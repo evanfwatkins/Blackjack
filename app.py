@@ -1,0 +1,988 @@
+"""A small, playable blackjack table built with Plotly Dash."""
+
+from typing import Dict, List, Optional
+
+from dash import ALL, Dash, Input, Output, State, ctx, dcc, html
+
+from blackjack import (
+    clear_bet,
+    clear_finished_hand,
+    clear_round_history,
+    commit_bet,
+    hand_total,
+    hand_totals_by_card,
+    hit,
+    load_balance,
+    new_game_state,
+    place_bet,
+    reveal_round_result,
+    stand,
+    start_round,
+)
+
+app = Dash(__name__, title="Blackjack")
+server = app.server
+
+COLORS = {
+    "background": "#080d0c",
+    "muted": "#94a39b",
+    "text": "#f2f5ef",
+    "gold": "#d9bd78",
+}
+
+CARD_FLIP_DURATION_MS = 1000
+CARD_DEAL_PAUSE_MS = 250
+CARD_DEAL_INTERVAL_MS = CARD_FLIP_DURATION_MS + CARD_DEAL_PAUSE_MS
+BALANCE_FLASH_DURATION_MS = 5600
+BALANCE_FLASH_STAGGER_MS = 650
+CARD_EXIT_DELAY_MS = (
+    BALANCE_FLASH_DURATION_MS + BALANCE_FLASH_STAGGER_MS + CARD_DEAL_PAUSE_MS
+)
+CARD_EXIT_DURATION_MS = 900
+
+
+def _card_face(
+    card: dict,
+    hidden: bool = False,
+    animation_delay: Optional[int] = None,
+    reveal_delay: Optional[int] = None,
+    sweeping: bool = False,
+    sweep_delay: int = 0,
+) -> html.Div:
+    class_name = "playing-card"
+    if animation_delay is not None:
+        class_name += " deal-flip"
+    elif reveal_delay is not None:
+        class_name += " reveal-flip"
+    if sweeping:
+        class_name += " card-sweep"
+    if hidden:
+        class_name += " face-down"
+
+    red = card["suit"] in ("♥", "♦")
+    color = "#c23f4d" if red else "#17211d"
+    return html.Div(
+        html.Div(
+            [
+                html.Div(
+                    [
+                        html.Div(card["rank"], style={"fontSize": "21px", "fontWeight": "700", "lineHeight": "1"}),
+                        html.Div(card["suit"], style={"fontSize": "25px", "lineHeight": "1.1"}),
+                    ],
+                    className="card-face card-front",
+                    style={"color": color},
+                ),
+                html.Div("♠", className="card-face card-back"),
+            ],
+            className="card-inner",
+            style={
+                "animationDelay": "{}ms".format(
+                    animation_delay
+                    if animation_delay is not None
+                    else reveal_delay or 0
+                )
+            },
+        ),
+        className=class_name,
+        style={
+            "width": "74px",
+            "height": "104px",
+            "perspective": "800px",
+            "flex": "0 0 auto",
+            "animationDelay": "{}ms".format(
+                sweep_delay
+                if sweeping
+                else animation_delay
+                if animation_delay is not None
+                else reveal_delay or 0
+            ),
+        },
+    )
+
+
+def _hand_cards(
+    hand: List[dict],
+    hide_hole_card: bool = False,
+    animation_delays: Optional[Dict[int, int]] = None,
+    reveal_delays: Optional[Dict[int, int]] = None,
+    sweeping: bool = False,
+) -> list:
+    return [
+        _card_face(
+            card,
+            hidden=hide_hole_card and index == 1,
+            animation_delay=(animation_delays or {}).get(index),
+            reveal_delay=(reveal_delays or {}).get(index),
+            sweeping=sweeping,
+            sweep_delay=index * 35,
+        )
+        for index, card in enumerate(hand)
+    ]
+
+
+def _score_label(label: str, animation_delays: Dict[int, int]) -> object:
+    if not animation_delays:
+        return label
+    latest_card_delay = max(animation_delays.values())
+    return html.Span(
+        label,
+        className="score-reveal",
+        style={
+            "animationDelay": "{}ms".format(
+                latest_card_delay + CARD_FLIP_DURATION_MS
+            )
+        },
+    )
+
+
+def _dealer_score_progression(
+    dealer: List[dict],
+    animation_delays: Optional[Dict[int, int]],
+    reveal_delays: Optional[Dict[int, int]],
+) -> object:
+    if not dealer:
+        return "Total —"
+
+    animation_delays = animation_delays or {}
+    reveal_delays = reveal_delays or {}
+    first_card_delay = max(
+        animation_delays.get(0, 0), reveal_delays.get(0, 0)
+    )
+    steps = [
+        (
+            "Showing {}".format(hand_totals_by_card(dealer)[0]),
+            first_card_delay + CARD_FLIP_DURATION_MS
+            if first_card_delay or 0 in animation_delays or 0 in reveal_delays
+            else 0,
+        )
+    ]
+    card_totals = hand_totals_by_card(dealer)
+    for index in range(1, len(dealer)):
+        card_delay = max(
+            animation_delays.get(index, 0), reveal_delays.get(index, 0)
+        )
+        steps.append(
+            (
+                "Total: {}".format(card_totals[index]),
+                card_delay + CARD_FLIP_DURATION_MS,
+            )
+        )
+
+    score_steps = []
+    for index, (label, reveal_time) in enumerate(steps):
+        is_final_step = index == len(steps) - 1
+        duration = (
+            1
+            if is_final_step
+            else max(1, steps[index + 1][1] - reveal_time)
+        )
+        score_steps.append(
+            html.Span(
+                label,
+                className=(
+                    "dealer-score-final"
+                    if is_final_step
+                    else "dealer-score-step"
+                ),
+                style={
+                    "animationDelay": "{}ms".format(reveal_time),
+                    "animationDuration": "{}ms".format(duration),
+                },
+            )
+        )
+    return html.Div(score_steps, className="dealer-score-sequence")
+
+
+def _table(
+    state: dict,
+    player_animation_delays: Optional[Dict[int, int]] = None,
+    dealer_animation_delays: Optional[Dict[int, int]] = None,
+    dealer_reveal_delays: Optional[Dict[int, int]] = None,
+) -> tuple:
+    player = state["player"]
+    dealer = state["dealer"]
+    in_round = state["phase"] == "playing"
+    dealer_cards = _hand_cards(
+        dealer,
+        hide_hole_card=in_round,
+        animation_delays=dealer_animation_delays,
+        reveal_delays=dealer_reveal_delays,
+        sweeping=state.get("cards_exiting", False),
+    )
+    player_cards = _hand_cards(
+        player,
+        animation_delays=player_animation_delays,
+        sweeping=state.get("cards_exiting", False),
+    )
+    if state["phase"] == "ready":
+        dealer_cards = []
+        player_cards = []
+
+    visible_dealer_hand = dealer[:1] if in_round else dealer
+    dealer_score = str(hand_total(visible_dealer_hand)) if visible_dealer_hand else "—"
+    if state["phase"] == "finished" and not state.get("result_revealed", False):
+        dealer_score = "—"
+    player_score = str(hand_total(player)) if player else "—"
+    dealer_score_delays = dict(dealer_animation_delays or {})
+    for index, delay in (dealer_reveal_delays or {}).items():
+        dealer_score_delays[index] = max(
+            delay, dealer_score_delays.get(index, delay)
+        )
+    result_is_visible = state.get("result_revealed", True)
+    message_color = (
+        COLORS["gold"]
+        if result_is_visible and state["result"] in ("win", "push")
+        else COLORS["text"]
+    )
+    message = state["message"]
+    if state["phase"] == "finished" and not state.get("result_revealed", True):
+        message = "Dealer is finishing the hand..."
+        dealer_score_label = _dealer_score_progression(
+            dealer, dealer_animation_delays, dealer_reveal_delays
+        )
+    else:
+        dealer_score_label = _score_label(
+            f"Showing {dealer_score}" if in_round else f"Total: {dealer_score}",
+            dealer_score_delays,
+        )
+    return (
+        dealer_cards,
+        player_cards,
+        dealer_score_label,
+        _score_label(f"Total: {player_score}", player_animation_delays or {}),
+        html.Span(message, style={"color": message_color}),
+        not in_round,
+        not in_round,
+        "Deal again" if state["phase"] == "finished" else "Deal cards",
+        _table_chips(state),
+    )
+
+
+def _format_money(amount_cents: int) -> str:
+    dollars, cents = divmod(amount_cents, 100)
+    if cents:
+        return "${:,.0f}.{:02d}".format(dollars, cents)
+    return "${:,.0f}".format(dollars)
+
+
+def _balance_flash(state: dict):
+    flashes = state.get("balance_flash", [])
+    if not flashes:
+        return None
+    return [
+        html.Span(
+            "{} {}".format(
+                "+" if flash["kind"] == "win" else "-",
+                _format_money(abs(flash["amount_cents"])),
+            ),
+            key=str(flash["id"]),
+            className="balance-flash-value flash-{}".format(flash["kind"]),
+            style={
+                "animationDelay": "{}ms".format(index * BALANCE_FLASH_STAGGER_MS)
+            },
+        )
+        for index, flash in enumerate(flashes)
+    ]
+
+
+def _transaction_history(state: dict):
+    history = state.get("round_history", [])
+    if not history:
+        return "No completed rounds yet."
+    return html.Table(
+        [
+            html.Thead(
+                html.Tr(
+                    [
+                        html.Th("Dealer"),
+                        html.Th("Player"),
+                        html.Th("Result"),
+                    ]
+                )
+            ),
+            html.Tbody(
+                [
+                    html.Tr(
+                        [
+                            html.Td(round_record["dealer"]),
+                            html.Td(round_record["player"]),
+                            html.Td(
+                                round_record["result"],
+                                className="result-{}".format(
+                                    round_record["result"].lower()
+                                ),
+                            ),
+                        ],
+                        key=str(index),
+                    )
+                    for index, round_record in enumerate(reversed(history))
+                ]
+            ),
+        ],
+        className="history-table",
+    )
+
+
+CHIP_COLORS = {
+    500: "#d94e54",
+    1000: "#4b8fd0",
+    2500: "#49a878",
+    5000: "#8c63c7",
+    10000: "#e6b94c",
+    50000: "#df7645",
+    100000: "#6d7886",
+    500000: "#303a42",
+}
+
+
+def _table_chips(state: dict) -> list:
+    chips = state.get("table_chips", {})
+    return [
+        html.Div(
+            [
+                html.Div(
+                    "${:,.0f}".format(int(value) / 100),
+                    className="table-chip",
+                    style={"background": CHIP_COLORS[int(value)]},
+                ),
+                html.Span(
+                    "×{}".format(count),
+                    style={"fontSize": "11px", "color": COLORS["text"]},
+                ),
+            ],
+            className="chip-stack",
+        )
+        for value, count in sorted(chips.items(), key=lambda item: int(item[0]))
+        if count
+    ]
+
+
+app.layout = html.Div(
+    [
+        dcc.Store(
+            id="game-state",
+            data=new_game_state(),
+        ),
+        dcc.Interval(
+            id="card-exit-timer",
+            interval=CARD_EXIT_DELAY_MS,
+            n_intervals=0,
+            disabled=True,
+        ),
+        dcc.Interval(
+            id="card-sweep-timer",
+            interval=CARD_EXIT_DURATION_MS + 100,
+            n_intervals=0,
+            disabled=True,
+        ),
+        dcc.Interval(
+            id="dealer-result-timer",
+            interval=1000,
+            n_intervals=0,
+            disabled=True,
+        ),
+        html.Main(
+            [
+                html.Div(
+                    [
+                        html.H1(
+                            "Blackjack",
+                            style={
+                                "fontSize": "28px",
+                                "letterSpacing": "-0.5px",
+                                "margin": "0 0 7px",
+                            },
+                        ),
+                        html.Div(
+                            [
+                                html.Span("Dealer stands on 17", style={"color": COLORS["muted"]}),
+                                html.Span("•", style={"color": "#56665c", "padding": "0 10px"}),
+                                html.Span("Natural blackjack pays 3:2", style={"color": COLORS["muted"]}),
+                            ],
+                            style={"fontSize": "12px"},
+                        ),
+                    ],
+                    className="game-heading",
+                ),
+                html.Div(
+                    [
+                html.Section(
+                    [
+                        html.Div(
+                            [],
+                            style={"display": "flex", "justifyContent": "flex-end", "alignItems": "center"},
+                            className="table-header",
+                        ),
+                        html.Div(
+                            [
+                                html.Div(
+                                    [
+                                        html.Div(
+                                            [
+                                                html.Div("DEALER", className="hand-name"),
+                                                html.Div(id="dealer-score", children="Total —", className="hand-score"),
+                                            ],
+                                            className="hand-info",
+                                        ),
+                                        html.Div(id="dealer-hand", className="hand-area"),
+                                    ],
+                                    className="hand-row",
+                                ),
+                                html.Div(className="table-divider"),
+                                html.Div(
+                                    [
+                                        html.Div(
+                                            [
+                                                html.Div("YOU", className="hand-name"),
+                                                html.Div(id="player-score", children="Total —", className="hand-score"),
+                                            ],
+                                            className="hand-info",
+                                        ),
+                                        html.Div(id="player-hand", className="hand-area"),
+                                    ],
+                                    className="hand-row",
+                                ),
+                            ],
+                            className="table-hands",
+                        ),
+                        html.Aside(
+                            [
+                                html.Div(
+                                    id="round-message",
+                                    children="Choose chips to set your bet.",
+                                    className="round-message",
+                                ),
+                                html.Div(
+                                    id="table-chip-pile",
+                                    className="table-chip-pile",
+                                ),
+                            ],
+                            className="table-bet-area",
+                        ),
+                    ],
+                    style={
+                        "background": "radial-gradient(ellipse at 50% 45%, #174c3b 0%, #103b30 58%, #0c3027 100%)",
+                        "border": "8px solid #211d18",
+                        "borderRadius": "48% / 15%",
+                        "boxShadow": "0 18px 50px #00000080, inset 0 0 0 1px #ffffff14",
+                        "padding": "20px clamp(18px, 5vw, 52px)",
+                        "minHeight": "370px",
+                    },
+                    className="table-felt",
+                ),
+                html.Div(
+                    [
+                        html.Button(
+                            "Hit",
+                            id="hit-button",
+                            n_clicks=0,
+                            disabled=True,
+                            style={"background": "#22342b", "color": COLORS["text"], "border": "1px solid #ffffff28"},
+                        ),
+                        html.Button(
+                            "Stand",
+                            id="stand-button",
+                            n_clicks=0,
+                            disabled=True,
+                            style={"background": "#22342b", "color": COLORS["text"], "border": "1px solid #ffffff28"},
+                        ),
+                    ],
+                    style={"display": "flex", "justifyContent": "center", "gap": "12px", "margin": "24px 0 18px", "flexWrap": "wrap"},
+                    className="game-controls",
+                ),
+                    ],
+                    className="table-stage",
+                ),
+                html.Div(
+                    [
+                        html.Aside(
+                            [
+                                html.Div(
+                                    "BANK",
+                                    style={
+                                        "fontSize": "11px",
+                                        "letterSpacing": "2px",
+                                        "fontWeight": "700",
+                                        "color": COLORS["gold"],
+                                        "marginBottom": "18px",
+                                    },
+                                ),
+                                html.Div(
+                                    [
+                                        html.Span("Balance", style={"color": COLORS["muted"], "fontSize": "13px"}),
+                                        html.Span(id="balance-value", children="$200", style={"fontSize": "19px", "fontWeight": "700"}),
+                                        html.Div(id="balance-flash", className="balance-flash"),
+                                    ],
+                                    className="bank-row",
+                                ),
+                                html.Div(
+                                    [
+                                        html.Span("Current bet", style={"color": COLORS["muted"], "fontSize": "13px"}),
+                                        html.Span(id="bet-value", children="$0", style={"fontSize": "19px", "fontWeight": "700"}),
+                                    ],
+                                    className="bank-row",
+                                ),
+                                html.Div(
+                                    [
+                                        html.Div(
+                                            "ADD TO BALANCE",
+                                            style={
+                                                "fontSize": "10px",
+                                                "letterSpacing": "1px",
+                                                "color": COLORS["muted"],
+                                                "margin": "14px 0 9px",
+                                            },
+                                        ),
+                                        html.Div(
+                                            [
+                                                html.Button(
+                                                    "+{:,.0f}".format(amount),
+                                                    id={"type": "load-funds", "value": amount},
+                                                    n_clicks=0,
+                                                    className="load-chip",
+                                                )
+                                                for amount in (5, 10, 25, 50, 100)
+                                            ],
+                                            id="balance-loaders",
+                                            className="load-chip-grid",
+                                        ),
+                                    ],
+                                    id="balance-load-section",
+                                    className="balance-load-section",
+                                    style={"display": "none"},
+                                ),
+                            ],
+                            className="bank-panel",
+                        ),
+                        html.Div(
+                            [
+                        html.Div(
+                            [
+                                html.Div("PLACE YOUR BET", style={"fontSize": "11px", "fontWeight": "700", "letterSpacing": "1.5px", "color": COLORS["gold"]}),
+                                html.Div("Click chips to add them to your wager.", style={"fontSize": "12px", "color": COLORS["muted"], "marginTop": "5px"}),
+                            ]
+                        ),
+                        html.Div(
+                            [
+                                html.Button(
+                                    html.Span(
+                                        "${:,.0f}".format(amount),
+                                        className="bet-chip",
+                                        style={"background": CHIP_COLORS[amount * 100]},
+                                    ),
+                                    id={"type": "bet-chip", "value": amount},
+                                    n_clicks=0,
+                                    className="bet-chip-button",
+                                )
+                                for amount in (5, 10, 25, 50, 100)
+                            ],
+                            className="bet-chip-row",
+                        ),
+                        html.Div(
+                            [
+                                html.Button(
+                                    "Clear bet",
+                                    id="clear-bet-button",
+                                    n_clicks=0,
+                                    disabled=True,
+                                    className="secondary-button",
+                                ),
+                                html.Button(
+                                    "Deal cards",
+                                    id="deal-button",
+                                    n_clicks=0,
+                                    disabled=True,
+                                    className="deal-button",
+                                ),
+                            ],
+                            className="bet-actions",
+                        ),
+                    ],
+                    id="betting-panel",
+                    className="betting-panel",
+                ),
+                    ],
+                    className="bottom-panels",
+                ),
+                html.Details(
+                    [
+                        html.Summary(
+                            "Transaction history (0)", id="history-summary"
+                        ),
+                        html.Div(
+                            "No completed rounds yet.",
+                            id="transaction-history-list",
+                            className="history-content",
+                        ),
+                        html.Button(
+                            "Clear history",
+                            id="clear-history-button",
+                            n_clicks=0,
+                            disabled=True,
+                            className="secondary-button",
+                        ),
+                    ],
+                    className="history-panel",
+                ),
+            ],
+            style={
+                "maxWidth": "1120px",
+                "margin": "0 auto",
+                "padding": "1px 18px 24px",
+            },
+        ),
+    ],
+    style={
+        "minHeight": "100vh",
+        "background": COLORS["background"],
+        "color": COLORS["text"],
+        "fontFamily": "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+    },
+)
+
+app.index_string = """<!DOCTYPE html>
+<html>
+  <head>
+    {%metas%}
+    <title>{%title%}</title>
+    {%favicon%}
+    {%css%}
+    <style>
+      * { box-sizing: border-box; }
+      html, body, #react-entry-point, #_dash-app-content { min-height: 100%; margin: 0; background: #080d0c; }
+      body { min-height: 100vh; }
+      button { min-width: 112px; padding: 12px 22px; border-radius: 8px; font: inherit; font-size: 14px; cursor: pointer; transition: transform .15s, opacity .15s; }
+      button:not(:disabled):hover { transform: translateY(-2px); }
+      button:disabled { opacity: .42; cursor: not-allowed; }
+      .playing-card { position: relative; perspective: 800px; border-radius: 9px; }
+      .card-inner { position: absolute; inset: 0; transform-style: preserve-3d; border-radius: 9px; box-shadow: 0 8px 18px #06100c66; }
+      .card-face { position: absolute; inset: 0; border-radius: 9px; backface-visibility: hidden; }
+      .card-front { background: #f8f6ef; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 5px; }
+      .card-back { background: repeating-linear-gradient(45deg, #173e35, #173e35 6px, #1d5145 6px, #1d5145 12px); border: 3px solid #f2f5ef; color: #e9c678; display: grid; place-items: center; font-size: 30px; transform: rotateY(180deg); }
+      .face-down { --card-rotation: 180deg; }
+      .face-down .card-inner { transform: rotateY(180deg); }
+      .deal-flip { animation: deal-arrive 1s cubic-bezier(.2, .75, .3, 1) both; }
+      .deal-flip .card-inner { animation: deal-flip 1s cubic-bezier(.2, .75, .3, 1) both; }
+      .reveal-flip { animation: reveal-shadow 1s ease-out both; }
+      .reveal-flip .card-inner { animation: reveal-flip 1s cubic-bezier(.2, .75, .3, 1) both; }
+      .card-sweep { animation: sweep-away .9s cubic-bezier(.55, 0, .9, .45) both; }
+      .table-stage { width: 100%; max-width: 980px; margin: 0 auto 18px; }
+      .table-felt { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) 190px; grid-template-rows: auto minmax(0, 1fr); align-items: stretch; column-gap: 18px; }
+      .table-header { grid-column: 1 / -1; }
+      .table-hands { min-width: 0; display: grid; grid-template-rows: 120px 28px 120px; align-items: center; }
+      .hand-row { min-width: 0; display: grid; grid-template-columns: minmax(130px, .34fr) minmax(0, 1fr); align-items: center; }
+      .hand-info { text-align: center; }
+      .hand-name { color: #e2ebe2; font-size: 16px; font-weight: 700; letter-spacing: 2px; }
+      .hand-score { color: #a9c2b1; font-size: 14px; margin-top: 6px; }
+      .hand-area { height: 112px; display: flex; justify-content: center; align-items: center; gap: 12px; margin: 4px 0; }
+      .table-divider { border-top: 1px solid #ffffff24; margin: 0 8px; }
+      .table-bet-area { min-width: 0; align-self: center; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 12px 4px 12px 18px; border-left: 1px solid #ffffff24; }
+      .round-message { min-height: 0; display: grid; place-items: center; text-align: center; font-size: 19px; line-height: 1.35; font-weight: 700; }
+      .score-reveal { animation: score-reveal 1ms linear both; }
+      .dealer-score-sequence { display: grid; }
+      .dealer-score-step, .dealer-score-final { grid-area: 1 / 1; }
+      .dealer-score-step { animation-name: dealer-score-step; animation-timing-function: linear; animation-fill-mode: both; }
+      .dealer-score-final { animation-name: score-reveal; animation-timing-function: linear; animation-fill-mode: both; }
+      .bottom-panels { display: grid; grid-template-columns: minmax(200px, .8fr) minmax(0, 1.7fr); align-items: stretch; gap: 18px; }
+      .bank-panel { background: #111a17; border: 1px solid #ffffff14; border-radius: 14px; padding: 22px 18px; }
+      .bank-row { display: flex; flex-direction: column; gap: 6px; padding: 13px 0; }
+      .bank-row + .bank-row { border-top: 1px solid #ffffff14; }
+      .balance-flash { min-height: 18px; }
+      .balance-flash-value { display: inline-block; font-size: 13px; font-weight: 700; animation: balance-flash 5.6s ease-out both; }
+      .flash-win { color: #58d68d; }
+      .flash-loss { color: #ff6b70; }
+      .balance-load-section { border-top: 1px solid #ffffff14; margin-top: 4px; }
+      .load-chip-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+      .load-chip { min-width: 0; padding: 7px 3px; border: 1px solid #ffffff20; background: #22342b; color: #f2f5ef; font-size: 11px; }
+      .betting-panel { background: #111a17; border: 1px solid #ffffff14; border-radius: 14px; padding: 18px; margin-top: 0; }
+      .bet-chip-row { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; margin: 18px 0; }
+      .bet-chip-button { min-width: 0; padding: 0; background: transparent; border: 0; }
+      .bet-chip { width: 58px; height: 58px; border: 4px dashed #ffffffbb; border-radius: 50%; display: grid; place-items: center; color: #fff; font-size: 12px; font-weight: 700; text-shadow: 0 1px 3px #000; box-shadow: 0 5px 12px #0006; }
+      .bet-actions { display: flex; justify-content: center; gap: 10px; }
+      .secondary-button { border: 1px solid #ffffff28; background: #22342b; color: #f2f5ef; }
+      .deal-button { background: #e9c678; color: #1c211a; border: 1px solid #f0d99f; font-weight: 700; }
+      .table-chip-pile { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); justify-items: center; align-items: center; gap: 12px 8px; }
+      .chip-stack { display: flex; align-items: center; gap: 5px; }
+      .table-chip { width: 48px; height: 48px; border: 4px dashed #ffffffbb; border-radius: 50%; display: grid; place-items: center; color: #fff; font-size: 10px; font-weight: 700; text-shadow: 0 1px 2px #000; box-shadow: 0 4px 8px #0006; }
+      .chip-stack > span { font-size: 13px !important; }
+      .history-panel { margin-top: 16px; padding: 14px 18px; background: #111a17; border: 1px solid #ffffff14; border-radius: 14px; color: #f2f5ef; }
+      .history-panel summary { cursor: pointer; color: #d9bd78; font-size: 13px; font-weight: 700; letter-spacing: .5px; }
+      .history-content { overflow-x: auto; margin: 12px 0; }
+      .history-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+      .history-table th, .history-table td { padding: 9px 10px; text-align: left; border-bottom: 1px solid #ffffff14; }
+      .history-table th { color: #94a39b; font-weight: 600; }
+      .result-win { color: #58d68d; font-weight: 700; }
+      .result-loss { color: #ff6b70; font-weight: 700; }
+      .result-push { color: #d9bd78; font-weight: 700; }
+      .game-heading { text-align: center; margin: 20px 0 16px; }
+      @media (min-width: 761px) and (max-height: 960px) {
+        .game-heading { margin: 14px 0 10px; }
+        .table-felt { min-height: 0 !important; padding: 12px 32px !important; }
+        .hand-area { height: 112px !important; margin: 4px 0 !important; }
+        .round-message { font-size: 17px; }
+        .table-chip { width: 40px; height: 40px; font-size: 9px; }
+        .table-bet-area { gap: 10px; padding-left: 12px; }
+        .game-controls { margin: 10px 0 8px !important; }
+        .betting-panel { margin-top: 0; padding: 10px 16px; }
+        .bet-chip-row { margin: 8px 0; }
+        .bet-chip { width: 46px; height: 46px; }
+        .game-controls button, .bet-actions button { padding: 9px 16px; }
+      }
+      @keyframes deal-arrive {
+        0% { opacity: 0; transform: translateY(-18px) scale(.96); }
+        55% { opacity: 1; }
+        100% { opacity: 1; transform: translateY(0) scale(1); }
+      }
+      @keyframes reveal-flip {
+        0% { transform: rotateY(180deg); }
+        100% { transform: rotateY(0deg); }
+      }
+      @keyframes deal-flip {
+        0% { transform: rotateY(90deg); }
+        100% { transform: rotateY(var(--card-rotation, 0deg)); }
+      }
+      @keyframes reveal-shadow {
+        0% { box-shadow: 0 14px 26px #06100caa; }
+        100% { box-shadow: 0 8px 18px #06100c66; }
+      }
+      @keyframes score-reveal {
+        from { opacity: 0; visibility: hidden; }
+        to { opacity: 1; visibility: visible; }
+      }
+      @keyframes dealer-score-step {
+        0% { opacity: 0; }
+        .1% { opacity: 1; }
+        99.9% { opacity: 1; }
+        100% { opacity: 0; }
+      }
+      @keyframes balance-flash {
+        0% { opacity: 0; transform: translateY(5px); }
+        15% { opacity: 1; transform: translateY(0); }
+        70% { opacity: 1; }
+        100% { opacity: 0; }
+      }
+      @keyframes sweep-away {
+        0% { opacity: 1; transform: translate(0, 0) scale(1) rotate(0); }
+        100% { opacity: 0; transform: translate(42vw, -22vh) scale(.08) rotate(24deg); }
+      }
+      @media (max-width: 540px) {
+        main section { border-radius: 36px / 10% !important; }
+      }
+      @media (max-width: 760px) {
+        .table-felt { grid-template-columns: minmax(0, 1fr); }
+        .table-header, .table-hands, .table-bet-area { grid-column: 1; }
+        .hand-row { grid-template-columns: minmax(100px, .28fr) minmax(0, 1fr); }
+        .hand-name { font-size: 14px; }
+        .hand-score { font-size: 13px; }
+        .table-bet-area { flex-direction: row; flex-wrap: wrap; border-left: 0; border-top: 1px solid #ffffff24; padding: 12px 0 0; }
+        .round-message { flex: 1 1 100%; }
+        .table-chip-pile { display: flex; justify-content: center; }
+        .bank-panel { display: grid; grid-template-columns: 1fr 1fr; align-items: center; padding: 14px 18px; }
+        .bank-panel > div:first-child { grid-column: 1 / -1; margin-bottom: 4px !important; }
+        .bank-row { padding: 8px 0; }
+        .bank-row + .bank-row { border-top: 0; border-left: 1px solid #ffffff14; padding-left: 18px; }
+        .balance-load-section { grid-column: 1 / -1; }
+      }
+      @media (max-width: 560px) {
+        .bottom-panels { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .deal-flip, .deal-flip .card-inner, .reveal-flip, .reveal-flip .card-inner, .balance-flash-value, .card-sweep, .score-reveal { animation-duration: 1ms !important; animation-delay: 0ms !important; }
+      }
+    </style>
+  </head>
+  <body>
+    {%app_entry%}
+    <footer>
+      {%config%}
+      {%scripts%}
+      {%renderer%}
+    </footer>
+  </body>
+</html>"""
+
+
+@app.callback(
+    Output("game-state", "data"),
+    Output("dealer-hand", "children"),
+    Output("player-hand", "children"),
+    Output("dealer-score", "children"),
+    Output("player-score", "children"),
+    Output("round-message", "children"),
+    Output("hit-button", "disabled"),
+    Output("stand-button", "disabled"),
+    Output("deal-button", "children"),
+    Output("table-chip-pile", "children"),
+    Output("balance-value", "children"),
+    Output("balance-flash", "children"),
+    Output("bet-value", "children"),
+    Output("betting-panel", "style"),
+    Output("balance-loaders", "style"),
+    Output("balance-load-section", "style"),
+    Output("clear-bet-button", "disabled"),
+    Output("deal-button", "disabled"),
+    Output("card-exit-timer", "disabled"),
+    Output("card-sweep-timer", "disabled"),
+    Output("dealer-result-timer", "interval"),
+    Output("dealer-result-timer", "disabled"),
+    Output("card-exit-timer", "interval"),
+    Output("transaction-history-list", "children"),
+    Output("history-summary", "children"),
+    Output("clear-history-button", "disabled"),
+    Input("deal-button", "n_clicks"),
+    Input("hit-button", "n_clicks"),
+    Input("stand-button", "n_clicks"),
+    Input("clear-bet-button", "n_clicks"),
+    Input({"type": "bet-chip", "value": ALL}, "n_clicks"),
+    Input({"type": "load-funds", "value": ALL}, "n_clicks"),
+    Input("card-exit-timer", "n_intervals"),
+    Input("card-sweep-timer", "n_intervals"),
+    Input("dealer-result-timer", "n_intervals"),
+    Input("clear-history-button", "n_clicks"),
+    State("game-state", "data"),
+    prevent_initial_call=True,
+)
+def play_round(
+    deal_clicks: int,
+    hit_clicks: int,
+    stand_clicks: int,
+    clear_clicks: int,
+    bet_chip_clicks: list,
+    load_funds_clicks: list,
+    card_exit_intervals: int,
+    card_sweep_intervals: int,
+    dealer_result_intervals: int,
+    clear_history_clicks: int,
+    state: dict,
+) -> tuple:
+    action = ctx.triggered_id
+    player_animation_delays = {}
+    dealer_animation_delays = {}
+    dealer_reveal_delays = {}
+    exit_timer_disabled = (
+        state["phase"] != "finished" or state.get("cards_exiting", False)
+    )
+    sweep_timer_disabled = (
+        state["phase"] != "finished" or not state.get("cards_exiting", False)
+    )
+    result_timer_disabled = True
+    result_timer_interval = 1000
+    exit_timer_interval = CARD_EXIT_DELAY_MS
+
+    if action == "card-exit-timer":
+        state["cards_exiting"] = True
+        exit_timer_disabled = True
+        sweep_timer_disabled = False
+    elif action == "card-sweep-timer":
+        state = clear_finished_hand(state)
+        exit_timer_disabled = True
+        sweep_timer_disabled = True
+    elif action == "dealer-result-timer":
+        state = reveal_round_result(state)
+        result_timer_disabled = True
+    elif action == "clear-history-button":
+        state = clear_round_history(state)
+    elif action == "deal-button":
+        if state["wager_settled"] or state["bet_cents"] <= 0:
+            state["message"] = "Choose at least one chip before dealing."
+        else:
+            shoe = state.get("shoe")
+            state = commit_bet(state)
+            state = start_round(shoe, state)
+            player_animation_delays = {
+                0: 0,
+                1: CARD_DEAL_INTERVAL_MS,
+            }
+            dealer_animation_delays = {
+                0: CARD_DEAL_INTERVAL_MS * 2,
+                1: CARD_DEAL_INTERVAL_MS * 3,
+            }
+    elif isinstance(action, dict) and action.get("type") == "bet-chip":
+        state = place_bet(state, int(action["value"]) * 100)
+    elif isinstance(action, dict) and action.get("type") == "load-funds":
+        state = load_balance(state, int(action["value"]) * 100)
+    elif action == "clear-bet-button":
+        state = clear_bet(state)
+    elif action == "hit-button":
+        old_player_count = len(state["player"])
+        old_dealer_count = len(state["dealer"])
+        state = hit(state)
+        if state["phase"] == "finished":
+            dealer_reveal_delays = {1: CARD_DEAL_INTERVAL_MS}
+        dealer_start_delay = (
+            CARD_DEAL_INTERVAL_MS * 2
+            if dealer_reveal_delays and len(state["dealer"]) > old_dealer_count
+            else 0
+        )
+        player_animation_delays = {
+            index: (index - old_player_count) * CARD_DEAL_INTERVAL_MS
+            for index in range(old_player_count, len(state["player"]))
+        }
+        dealer_animation_delays = {
+            index: dealer_start_delay
+            + (index - old_dealer_count) * CARD_DEAL_INTERVAL_MS
+            for index in range(old_dealer_count, len(state["dealer"]))
+        }
+    elif action == "stand-button":
+        old_dealer_count = len(state["dealer"])
+        state = stand(state)
+        dealer_reveal_delays = {1: 0}
+        dealer_animation_delays = {
+            index: CARD_DEAL_INTERVAL_MS
+            + (index - old_dealer_count) * CARD_DEAL_INTERVAL_MS
+            for index in range(old_dealer_count, len(state["dealer"]))
+        }
+
+    if state["phase"] == "finished":
+        exit_timer_disabled = state.get("cards_exiting", False)
+        sweep_timer_disabled = not state.get("cards_exiting", False)
+        if not state.get("result_revealed", False):
+            if "result_reveal_delay_ms" not in state:
+                last_dealer_animation_delay = max(
+                    list(dealer_animation_delays.values())
+                    + list(dealer_reveal_delays.values())
+                    + [0]
+                )
+                state["result_reveal_delay_ms"] = (
+                    last_dealer_animation_delay + CARD_FLIP_DURATION_MS + 50
+                )
+            result_timer_interval = state["result_reveal_delay_ms"]
+            result_timer_disabled = False
+            state["card_exit_delay_ms"] = max(
+                CARD_EXIT_DELAY_MS, result_timer_interval + 100
+            )
+        exit_timer_interval = state.get("card_exit_delay_ms", CARD_EXIT_DELAY_MS)
+
+    in_round = state["phase"] == "playing"
+    history = state.get("round_history", [])
+    return (
+        state,
+        *_table(
+            state,
+            player_animation_delays=player_animation_delays,
+            dealer_animation_delays=dealer_animation_delays,
+            dealer_reveal_delays=dealer_reveal_delays,
+        ),
+        _format_money(state["balance_cents"]),
+        _balance_flash(state),
+        _format_money(state["bet_cents"]),
+        {"display": "none"} if state["phase"] == "finished" else {},
+        {"display": "none"} if in_round else {},
+        {}
+        if state["balance_cents"] <= 500 and state["bet_cents"] == 0
+        else {"display": "none"},
+        state["phase"] != "ready" or state["wager_settled"],
+        in_round or state["wager_settled"] or state["bet_cents"] <= 0,
+        exit_timer_disabled,
+        sweep_timer_disabled,
+        result_timer_interval,
+        result_timer_disabled,
+        exit_timer_interval,
+        _transaction_history(state),
+        "Transaction history ({})".format(len(history)),
+        not history,
+    )
+
+
+if __name__ == "__main__":
+    app.run(debug=True)
