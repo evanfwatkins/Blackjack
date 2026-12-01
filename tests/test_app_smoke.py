@@ -8,13 +8,7 @@ class DashSmokeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.client = app.server.test_client()
 
-    def test_dash_routes_are_available(self) -> None:
-        for path in ("/", "/_dash-layout", "/_dash-dependencies"):
-            with self.subTest(path=path):
-                response = self.client.get(path)
-                self.assertEqual(response.status_code, 200)
-
-    def test_dealer_ready_callback_enables_player_actions(self) -> None:
+    def trigger_callback(self, state: dict, changed_property: str) -> dict:
         callback_key, callback = next(
             (key, value)
             for key, value in app.callback_map.items()
@@ -23,28 +17,14 @@ class DashSmokeTests(unittest.TestCase):
                 for output in value["output"]
             )
         )
-        state = new_game_state()
-        state.update(
-            {
-                "phase": "playing",
-                "player": [
-                    {"rank": "10", "suit": "♠"},
-                    {"rank": "7", "suit": "♥"},
-                ],
-                "dealer": [
-                    {"rank": "6", "suit": "♣"},
-                    {"rank": "K", "suit": "♦"},
-                ],
-                "dealer_deal_ready": False,
-            }
-        )
+        changed_id = changed_property.rsplit(".", 1)[0]
         inputs = [
             {
                 "id": item["id"],
                 "property": item["property"],
                 "value": (
                     1
-                    if item["id"] == "dealer-deal-ready-timer"
+                    if item["id"] == changed_id
                     else [] if "ALL" in item["id"] else None
                 ),
             }
@@ -62,7 +42,6 @@ class DashSmokeTests(unittest.TestCase):
             {"id": output.component_id, "property": output.component_property}
             for output in callback["output"]
         ]
-
         response = self.client.post(
             "/_dash-update-component",
             json={
@@ -70,15 +49,105 @@ class DashSmokeTests(unittest.TestCase):
                 "outputs": outputs,
                 "inputs": inputs,
                 "state": states,
-                "changedPropIds": ["dealer-deal-ready-timer.n_intervals"],
+                "changedPropIds": [changed_property],
             },
         )
-
         self.assertEqual(response.status_code, 200)
-        result = response.get_json()["response"]
+        return response.get_json()["response"]
+
+    def test_dash_routes_are_available(self) -> None:
+        for path in ("/", "/_dash-layout", "/_dash-dependencies"):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200)
+
+    def test_dealer_ready_callback_enables_player_actions(self) -> None:
+        state = new_game_state()
+        state.update(
+            {
+                "phase": "playing",
+                "player": [
+                    {"rank": "10", "suit": "♠"},
+                    {"rank": "7", "suit": "♥"},
+                ],
+                "dealer": [
+                    {"rank": "6", "suit": "♣"},
+                    {"rank": "K", "suit": "♦"},
+                ],
+                "dealer_deal_ready": False,
+            }
+        )
+        result = self.trigger_callback(
+            state, "dealer-deal-ready-timer.n_intervals"
+        )
         self.assertTrue(result["game-state"]["data"]["dealer_deal_ready"])
         self.assertFalse(result["hit-button"]["disabled"])
         self.assertFalse(result["stand-button"]["disabled"])
+        self.assertEqual(result["hit-button"]["style"]["background"], "#f28c28")
+        self.assertEqual(result["stand-button"]["style"]["background"], "#f28c28")
+        self.assertEqual(result["split-button"]["style"]["display"], "none")
+
+    def test_split_button_appears_for_a_ready_opening_pair(self) -> None:
+        state = new_game_state()
+        state.update(
+            {
+                "phase": "playing",
+                "player": [
+                    {"rank": "8", "suit": "♠"},
+                    {"rank": "8", "suit": "♥"},
+                ],
+                "dealer": [
+                    {"rank": "6", "suit": "♣"},
+                    {"rank": "K", "suit": "♦"},
+                ],
+                "dealer_deal_ready": False,
+                "balance_cents": 19000,
+                "bet_cents": 1000,
+                "table_chips": {"1000": 1},
+                "wager_settled": False,
+                "wager_debited": True,
+            }
+        )
+
+        result = self.trigger_callback(
+            state, "dealer-deal-ready-timer.n_intervals"
+        )
+
+        self.assertEqual(result["split-button"]["style"]["display"], "inline-block")
+
+    def test_split_button_callback_charges_and_stores_both_hands(self) -> None:
+        state = new_game_state()
+        state.update(
+            {
+                "phase": "playing",
+                "player": [
+                    {"rank": "8", "suit": "♠"},
+                    {"rank": "8", "suit": "♥"},
+                ],
+                "dealer": [
+                    {"rank": "6", "suit": "♣"},
+                    {"rank": "K", "suit": "♦"},
+                ],
+                "shoe": [
+                    {"rank": "3", "suit": "♠"},
+                    {"rank": "2", "suit": "♠"},
+                ],
+                "dealer_deal_ready": True,
+                "balance_cents": 19000,
+                "bet_cents": 1000,
+                "table_chips": {"1000": 1},
+                "wager_settled": False,
+                "wager_debited": True,
+            }
+        )
+
+        result = self.trigger_callback(state, "split-button.n_clicks")
+        updated_state = result["game-state"]["data"]
+
+        self.assertTrue(updated_state["has_split"])
+        self.assertEqual(updated_state["balance_cents"], 18000)
+        self.assertEqual(len(updated_state["player"]), 2)
+        self.assertEqual(len(updated_state["split_hands"]), 1)
 
 
 if __name__ == "__main__":

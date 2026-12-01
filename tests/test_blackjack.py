@@ -7,6 +7,7 @@ from blackjack import (
     FUNDING_AMOUNTS,
     FUNDING_QUESTIONS,
     answer_funding_question,
+    can_split_hand,
     clear_bet,
     clear_finished_hand,
     clear_round_history,
@@ -18,9 +19,11 @@ from blackjack import (
     load_balance,
     new_game_state,
     open_funding_picker,
+    player_hands,
     place_bet,
     reveal_round_result,
     settle_bet,
+    split_hand,
     stand,
     start_round,
 )
@@ -65,6 +68,7 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(len(state["player"]), 2)
         self.assertEqual(len(state["dealer"]), 2)
         self.assertEqual(len(state["shoe"]), 12)
+        self.assertEqual(state["bet_cents"], 0)
 
     def test_hit_busts_and_finishes_round(self) -> None:
         state = {
@@ -487,6 +491,130 @@ class BettingTests(unittest.TestCase):
         reveal_round_result(state)
         self.assertEqual(state["balance_cents"], FUNDED_BALANCE_CENTS - 500)
         self.assertTrue(state["wager_settled"])
+
+
+class SplittingTests(unittest.TestCase):
+    def split_ready_state(
+        self,
+        first_rank: str = "8",
+        second_rank: str = "8",
+        balance_cents: int = FUNDED_BALANCE_CENTS - 1000,
+        shoe: list = None,
+    ) -> dict:
+        state = funded_game_state()
+        state.update(
+            {
+                "phase": "playing",
+                "player": [card(first_rank), card(second_rank, "♥")],
+                "dealer": [card("10"), card("6", "♦")],
+                "shoe": shoe if shoe is not None else [card("3"), card("2")],
+                "dealer_deal_ready": True,
+                "balance_cents": balance_cents,
+                "bet_cents": 1000,
+                "table_chips": {"1000": 1},
+                "wager_settled": False,
+                "wager_debited": True,
+            }
+        )
+        return state
+
+    def test_split_requires_matching_ranks_ready_hand_and_second_wager(self) -> None:
+        eligible = self.split_ready_state()
+        self.assertTrue(can_split_hand(eligible))
+
+        self.assertFalse(
+            can_split_hand(self.split_ready_state("8", "9"))
+        )
+        self.assertFalse(
+            can_split_hand(self.split_ready_state(balance_cents=999))
+        )
+        not_ready = self.split_ready_state()
+        not_ready["dealer_deal_ready"] = False
+        self.assertFalse(can_split_hand(not_ready))
+
+    def test_split_deducts_second_stake_and_creates_two_hands(self) -> None:
+        state = self.split_ready_state()
+
+        split_hand(state)
+
+        self.assertEqual(player_hands(state), [[card("8"), card("2")], [card("8", "♥"), card("3")]])
+        self.assertEqual(state["balance_cents"], FUNDED_BALANCE_CENTS - 2000)
+        self.assertEqual(state["bet_cents"], 2000)
+        self.assertEqual(state["table_chips"], {"1000": 2})
+        self.assertEqual(state["hand_bets_cents"], [1000, 1000])
+        self.assertTrue(state["has_split"])
+        self.assertFalse(can_split_hand(state))
+
+    def test_split_hands_play_sequentially_and_settle_each_wager(self) -> None:
+        state = self.split_ready_state(
+            shoe=[card("2"), card("10"), card("3"), card("2")]
+        )
+        split_hand(state)
+
+        hit(state)
+        self.assertEqual(state["active_hand_index"], 0)
+        stand(state)
+        self.assertEqual(state["active_hand_index"], 1)
+        self.assertEqual(state["phase"], "playing")
+        stand(state)
+
+        self.assertEqual(state["phase"], "finished")
+        self.assertEqual(state["hand_outcomes"], ["win", "loss"])
+        self.assertEqual(state["result"], "mixed")
+        reveal_round_result(state)
+        self.assertEqual(state["balance_cents"], FUNDED_BALANCE_CENTS)
+        self.assertTrue(state["wager_settled"])
+        self.assertEqual(state["bet_cents"], 0)
+
+    def test_split_pushes_refund_each_stake(self) -> None:
+        state = self.split_ready_state(
+            shoe=[card("10"), card("10")]
+        )
+        state["dealer"] = [card("10"), card("8", "♦")]
+        split_hand(state)
+
+        stand(state)
+        stand(state)
+        self.assertEqual(state["hand_outcomes"], ["push", "push"])
+
+        reveal_round_result(state)
+
+        self.assertEqual(state["balance_cents"], FUNDED_BALANCE_CENTS)
+        self.assertEqual(state["balance_flash"][-1]["amount_cents"], 2000)
+
+    def test_losing_both_split_hands_at_zero_prompts_for_funding(self) -> None:
+        state = self.split_ready_state(
+            balance_cents=1000,
+            shoe=[card("3"), card("2")],
+        )
+        state["dealer"] = [card("10"), card("10", "♦")]
+        split_hand(state)
+
+        stand(state)
+        stand(state)
+        self.assertEqual(state["hand_outcomes"], ["loss", "loss"])
+
+        reveal_round_result(state)
+
+        self.assertEqual(state["balance_cents"], 0)
+        self.assertTrue(state["funding_picker_open"])
+
+    def test_split_aces_receive_one_card_each_and_do_not_get_natural_bonus(self) -> None:
+        state = self.split_ready_state(
+            first_rank="A",
+            second_rank="A",
+            shoe=[card("9"), card("10")],
+        )
+        state["dealer"] = [card("10"), card("8", "♦")]
+
+        split_hand(state)
+
+        self.assertEqual(state["phase"], "finished")
+        self.assertEqual(player_hands(state), [[card("A"), card("10")], [card("A", "♥"), card("9")]])
+        self.assertEqual(state["hand_outcomes"], ["win", "win"])
+        self.assertEqual(state["result"], "win")
+        reveal_round_result(state)
+        self.assertEqual(state["balance_cents"], FUNDED_BALANCE_CENTS + 2000)
 
 
 if __name__ == "__main__":

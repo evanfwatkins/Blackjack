@@ -6,12 +6,15 @@ from dash import ALL, Dash, Input, Output, State, ctx, dcc, html
 
 from blackjack import (
     FUNDING_AMOUNTS,
+    active_player_hand,
     clear_bet,
     clear_finished_hand,
     close_learning_summary,
     clear_round_history,
     commit_bet,
     answer_funding_question,
+    can_player_act,
+    can_split_hand,
     hand_total,
     hand_totals_by_card,
     hit,
@@ -19,7 +22,9 @@ from blackjack import (
     new_game_state,
     open_funding_picker,
     place_bet,
+    player_hands,
     reveal_round_result,
+    split_hand,
     stand,
     start_round,
 )
@@ -202,13 +207,16 @@ def _dealer_score_progression(
 def _table(
     state: dict,
     player_animation_delays: Optional[Dict[int, int]] = None,
+    player_hand_animation_delays: Optional[Dict[int, Dict[int, int]]] = None,
     dealer_animation_delays: Optional[Dict[int, int]] = None,
     dealer_reveal_delays: Optional[Dict[int, int]] = None,
 ) -> tuple:
-    player = state["player"]
+    hands = player_hands(state)
+    active_hand_index = state.get("active_hand_index", 0)
+    active_hand = active_player_hand(state)
     dealer = state["dealer"]
     in_round = state["phase"] == "playing"
-    can_act = in_round and state.get("dealer_deal_ready", True)
+    can_act = can_player_act(state)
     dealer_cards = _hand_cards(
         dealer,
         hide_hole_card=in_round,
@@ -216,11 +224,55 @@ def _table(
         reveal_delays=dealer_reveal_delays,
         sweeping=state.get("cards_exiting", False),
     )
-    player_cards = _hand_cards(
-        player,
-        animation_delays=player_animation_delays,
-        sweeping=state.get("cards_exiting", False),
-    )
+    if len(hands) > 1:
+        statuses = state.get("hand_statuses", [])
+        outcomes = state.get("hand_outcomes", [])
+        hand_views = []
+        for index, hand in enumerate(hands):
+            animation_delays = (player_hand_animation_delays or {}).get(index)
+            if animation_delays is None and index == active_hand_index:
+                animation_delays = player_animation_delays
+            if state.get("result_revealed") and index < len(outcomes):
+                hand_status = outcomes[index].title()
+            elif index < len(statuses) and statuses[index] == "bust":
+                hand_status = "Bust"
+            elif index < len(statuses) and statuses[index] == "stood":
+                hand_status = "Stand"
+            elif in_round and index == active_hand_index:
+                hand_status = "Active"
+            else:
+                hand_status = "Up next"
+            hand_views.append(
+                html.Div(
+                    [
+                        html.Div(
+                            "Hand {} · {}".format(index + 1, hand_status),
+                            className="split-hand-label",
+                        ),
+                        html.Div(
+                            _hand_cards(
+                                hand,
+                                animation_delays=animation_delays,
+                                sweeping=state.get("cards_exiting", False),
+                            ),
+                            className="split-hand-cards",
+                        ),
+                    ],
+                    className=(
+                        "split-hand-view active"
+                        if in_round and index == active_hand_index
+                        else "split-hand-view"
+                    ),
+                    key=str(index),
+                )
+            )
+        player_cards = html.Div(hand_views, className="split-hand-container")
+    else:
+        player_cards = _hand_cards(
+            state["player"],
+            animation_delays=player_animation_delays,
+            sweeping=state.get("cards_exiting", False),
+        )
     if state["phase"] == "ready":
         dealer_cards = []
         player_cards = []
@@ -229,7 +281,12 @@ def _table(
     dealer_score = str(hand_total(visible_dealer_hand)) if visible_dealer_hand else "—"
     if state["phase"] == "finished" and not state.get("result_revealed", False):
         dealer_score = "—"
-    player_score = str(hand_total(player)) if player else "—"
+    player_score = str(hand_total(active_hand)) if active_hand else "—"
+    active_player_animation_delays = (
+        (player_hand_animation_delays or {}).get(active_hand_index)
+        or player_animation_delays
+        or {}
+    )
     dealer_score_delays = dict(dealer_animation_delays or {})
     for index, delay in (dealer_reveal_delays or {}).items():
         dealer_score_delays[index] = max(
@@ -256,10 +313,27 @@ def _table(
         dealer_cards,
         player_cards,
         dealer_score_label,
-        _score_label(f"Total: {player_score}", player_animation_delays or {}),
+        _score_label(f"Total: {player_score}", active_player_animation_delays),
         html.Span(message, style={"color": message_color}),
         not can_act,
         not can_act,
+        {
+            "background": "#f28c28" if can_act else "#22342b",
+            "color": "#1c211a" if can_act else COLORS["text"],
+            "border": "1px solid #ffb05a" if can_act else "1px solid #ffffff28",
+        },
+        {
+            "background": "#f28c28" if can_act else "#22342b",
+            "color": "#1c211a" if can_act else COLORS["text"],
+            "border": "1px solid #ffb05a" if can_act else "1px solid #ffffff28",
+        },
+        {
+            "display": "inline-block" if can_split_hand(state) else "none",
+            "background": "#e9c678",
+            "color": "#1c211a",
+            "border": "1px solid #f0d99f",
+            "fontWeight": "700",
+        },
         "Deal again" if state["phase"] == "finished" else "Deal cards",
         _table_chips(state),
     )
@@ -693,6 +767,18 @@ app.layout = html.Div(
                             disabled=True,
                             style={"background": "#22342b", "color": COLORS["text"], "border": "1px solid #ffffff28"},
                         ),
+                        html.Button(
+                            "Split",
+                            id="split-button",
+                            n_clicks=0,
+                            style={
+                                "display": "none",
+                                "background": "#e9c678",
+                                "color": "#1c211a",
+                                "border": "1px solid #f0d99f",
+                                "fontWeight": "700",
+                            },
+                        ),
                     ],
                     style={"display": "flex", "justifyContent": "center", "gap": "12px", "margin": "24px 0 18px", "flexWrap": "wrap"},
                     className="game-controls",
@@ -752,8 +838,7 @@ app.layout = html.Div(
                             [
                         html.Div(
                             [
-                                html.Div("PLACE YOUR BET", style={"fontSize": "11px", "fontWeight": "700", "letterSpacing": "1.5px", "color": COLORS["gold"]}),
-                                html.Div("Click chips to add them to your wager.", style={"fontSize": "12px", "color": COLORS["muted"], "marginTop": "5px"}),
+                                html.Div("PLACE YOUR BET", style={"fontSize": "11px", "fontWeight": "700", "letterSpacing": "1.5px", "color": COLORS["gold"]})
                             ]
                         ),
                         html.Div(
@@ -846,6 +931,7 @@ app.index_string = """<!DOCTYPE html>
       html, body, #react-entry-point, #_dash-app-content { min-height: 100%; margin: 0; background: #080d0c; }
       body { min-height: 100vh; }
       button { min-width: 112px; padding: 12px 22px; border-radius: 8px; font: inherit; font-size: 14px; cursor: pointer; transition: transform .15s, opacity .15s; }
+      #hit-button:not(:disabled), #stand-button:not(:disabled) { background-color: #f28c28 !important; color: #1c211a !important; border: 1px solid #ffb05a !important; }
       button:not(:disabled):hover { transform: translateY(-2px); }
       button:disabled { opacity: .42; cursor: not-allowed; }
       .playing-card { position: relative; perspective: 800px; border-radius: 9px; }
@@ -869,6 +955,14 @@ app.index_string = """<!DOCTYPE html>
       .hand-name { color: #e2ebe2; font-size: 16px; font-weight: 700; letter-spacing: 2px; }
       .hand-score { color: #a9c2b1; font-size: 14px; margin-top: 6px; }
       .hand-area { height: 112px; display: flex; justify-content: center; align-items: center; gap: 12px; margin: 4px 0; }
+      .split-hand-container { width: 100%; display: flex; justify-content: center; align-items: center; gap: 12px; }
+      .split-hand-view { min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 5px 8px; border-radius: 8px; }
+      .split-hand-view.active { background: #ffffff12; outline: 1px solid #d9bd7888; }
+      .split-hand-label { color: #d9bd78; font-size: 11px; font-weight: 700; white-space: nowrap; }
+      .split-hand-cards { display: flex; justify-content: center; align-items: center; gap: 4px; }
+      .split-hand-cards .playing-card { width: 48px !important; height: 68px !important; }
+      .split-hand-cards .card-front > div:first-child { font-size: 15px !important; }
+      .split-hand-cards .card-front > div:last-child { font-size: 18px !important; }
       .table-divider { border-top: 1px solid #ffffff24; margin: 0 8px; }
       .table-bet-area { min-width: 0; align-self: center; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 12px 4px 12px 18px; border-left: 1px solid #ffffff24; }
       .round-message { min-height: 0; display: grid; place-items: center; text-align: center; font-size: 19px; line-height: 1.35; font-weight: 700; }
@@ -935,6 +1029,12 @@ app.index_string = """<!DOCTYPE html>
         .table-felt { min-height: 0 !important; padding: 8px 18px !important; }
         .table-hands { grid-template-rows: 88px 18px 88px; }
         .hand-area { height: 80px !important; gap: 6px; margin: 0 !important; }
+        .split-hand-container { gap: 4px; }
+        .split-hand-view { padding: 2px; }
+        .split-hand-label { font-size: 9px; }
+        .split-hand-cards .playing-card { width: 38px !important; height: 54px !important; }
+        .split-hand-cards .card-front > div:first-child { font-size: 12px !important; }
+        .split-hand-cards .card-front > div:last-child { font-size: 14px !important; }
         .playing-card { width: 60px !important; height: 84px !important; }
         .card-front > div:first-child { font-size: 17px !important; }
         .card-front > div:last-child { font-size: 20px !important; }
@@ -1044,6 +1144,9 @@ app.index_string = """<!DOCTYPE html>
     Output("round-message", "children"),
     Output("hit-button", "disabled"),
     Output("stand-button", "disabled"),
+    Output("hit-button", "style"),
+    Output("stand-button", "style"),
+    Output("split-button", "style"),
     Output("deal-button", "children"),
     Output("table-chip-pile", "children"),
     Output("balance-value", "children"),
@@ -1085,6 +1188,7 @@ app.index_string = """<!DOCTYPE html>
     Input("deal-button", "n_clicks"),
     Input("hit-button", "n_clicks"),
     Input("stand-button", "n_clicks"),
+    Input("split-button", "n_clicks"),
     Input("clear-bet-button", "n_clicks"),
     Input({"type": "bet-chip", "value": ALL}, "n_clicks"),
     Input("add-funds-button", "n_clicks"),
@@ -1104,6 +1208,7 @@ def play_round(
     deal_clicks: int,
     hit_clicks: int,
     stand_clicks: int,
+    split_clicks: int,
     clear_clicks: int,
     bet_chip_clicks: list,
     add_funds_clicks: int,
@@ -1120,6 +1225,7 @@ def play_round(
 ) -> tuple:
     action = ctx.triggered_id
     player_animation_delays = {}
+    player_hand_animation_delays = {}
     dealer_animation_delays = {}
     dealer_reveal_delays = {}
     exit_timer_disabled = (
@@ -1185,7 +1291,8 @@ def play_round(
     elif action == "clear-bet-button":
         state = clear_bet(state)
     elif action == "hit-button":
-        old_player_count = len(state["player"])
+        old_active_hand_index = state.get("active_hand_index", 0)
+        old_player_count = len(active_player_hand(state))
         old_dealer_count = len(state["dealer"])
         state = hit(state)
         if state["phase"] == "finished":
@@ -1195,10 +1302,15 @@ def play_round(
             if dealer_reveal_delays and len(state["dealer"]) > old_dealer_count
             else 0
         )
-        player_animation_delays = {
+        new_active_hand = player_hands(state)[old_active_hand_index]
+        hand_animation_delays = {
             index: (index - old_player_count) * CARD_DEAL_INTERVAL_MS
-            for index in range(old_player_count, len(state["player"]))
+            for index in range(old_player_count, len(new_active_hand))
         }
+        if state.get("has_split"):
+            player_hand_animation_delays[old_active_hand_index] = hand_animation_delays
+        else:
+            player_animation_delays = hand_animation_delays
         dealer_animation_delays = {
             index: dealer_start_delay
             + (index - old_dealer_count) * CARD_DEAL_INTERVAL_MS
@@ -1207,12 +1319,28 @@ def play_round(
     elif action == "stand-button":
         old_dealer_count = len(state["dealer"])
         state = stand(state)
-        dealer_reveal_delays = {1: 0}
-        dealer_animation_delays = {
-            index: CARD_DEAL_INTERVAL_MS
-            + (index - old_dealer_count) * CARD_DEAL_INTERVAL_MS
-            for index in range(old_dealer_count, len(state["dealer"]))
+        if state["phase"] == "finished":
+            dealer_reveal_delays = {1: 0}
+            dealer_animation_delays = {
+                index: CARD_DEAL_INTERVAL_MS
+                + (index - old_dealer_count) * CARD_DEAL_INTERVAL_MS
+                for index in range(old_dealer_count, len(state["dealer"]))
+            }
+    elif action == "split-button":
+        old_dealer_count = len(state["dealer"])
+        state = split_hand(state)
+        player_hand_animation_delays = {
+            0: {1: 0},
+            1: {1: CARD_DEAL_INTERVAL_MS},
         }
+        if state["phase"] == "finished":
+            split_transition_delay = CARD_DEAL_INTERVAL_MS * 2
+            dealer_reveal_delays = {1: split_transition_delay}
+            dealer_animation_delays = {
+                index: split_transition_delay + CARD_DEAL_INTERVAL_MS
+                + (index - old_dealer_count) * CARD_DEAL_INTERVAL_MS
+                for index in range(old_dealer_count, len(state["dealer"]))
+            }
 
     if state["phase"] == "finished":
         exit_timer_disabled = state.get("cards_exiting", False)
@@ -1293,6 +1421,7 @@ def play_round(
         *_table(
             state,
             player_animation_delays=player_animation_delays,
+            player_hand_animation_delays=player_hand_animation_delays,
             dealer_animation_delays=dealer_animation_delays,
             dealer_reveal_delays=dealer_reveal_delays,
         ),

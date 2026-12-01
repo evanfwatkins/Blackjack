@@ -551,22 +551,140 @@ def _is_blackjack(hand: List[Card]) -> bool:
     return len(hand) == 2 and hand_total(hand) == 21
 
 
-def _finish_after_dealer_play(state: dict) -> dict:
-    while hand_total(state["dealer"]) < 17:
-        state["dealer"].append(_draw_card(state))
+def player_hands(state: dict) -> List[List[Card]]:
+    return [state["player"]] + state.get("split_hands", [])
 
-    player_total = hand_total(state["player"])
+
+def active_player_hand(state: dict) -> List[Card]:
+    hands = player_hands(state)
+    index = state.get("active_hand_index", 0)
+    return hands[index] if 0 <= index < len(hands) else hands[0]
+
+
+def _hand_statuses(state: dict) -> List[str]:
+    count = len(player_hands(state))
+    statuses = state.setdefault("hand_statuses", ["playing"] * count)
+    statuses.extend(["playing"] * (count - len(statuses)))
+    return statuses
+
+
+def can_player_act(state: dict) -> bool:
+    if state["phase"] != "playing" or not state.get("dealer_deal_ready", True):
+        return False
+    index = state.get("active_hand_index", 0)
+    statuses = _hand_statuses(state)
+    return 0 <= index < len(statuses) and statuses[index] == "playing"
+
+
+def can_split_hand(state: dict) -> bool:
+    if (
+        not can_player_act(state)
+        or state.get("has_split")
+        or len(player_hands(state)) != 1
+        or state.get("active_hand_index", 0) != 0
+        or len(state["player"]) != 2
+        or not state.get("wager_debited")
+        or state["bet_cents"] <= 0
+        or state["balance_cents"] < state["bet_cents"]
+    ):
+        return False
+    return state["player"][0]["rank"] == state["player"][1]["rank"]
+
+
+def _advance_player_hand(state: dict) -> dict:
+    statuses = _hand_statuses(state)
+    for index in range(state.get("active_hand_index", 0) + 1, len(statuses)):
+        if statuses[index] == "playing":
+            state["active_hand_index"] = index
+            state["message"] = "Play split hand {}.".format(index + 1)
+            return state
+    return _finish_after_dealer_play(state)
+
+
+def _finish_after_dealer_play(state: dict) -> dict:
+    hands = player_hands(state)
+    statuses = _hand_statuses(state)
+    if any(status != "bust" for status in statuses[:len(hands)]):
+        while hand_total(state["dealer"]) < 17:
+            state["dealer"].append(_draw_card(state))
     dealer_total = hand_total(state["dealer"])
-    if dealer_total > 21 or player_total > dealer_total:
-        state["result"] = "win"
-        state["message"] = "You win!"
-    elif player_total < dealer_total:
-        state["result"] = "loss"
-        state["message"] = "Dealer wins this round."
+
+    outcomes = []
+    for hand, status in zip(hands, statuses):
+        player_total = hand_total(hand)
+        if status == "bust" or player_total > 21 or dealer_total > 21:
+            outcomes.append("win" if dealer_total > 21 and player_total <= 21 else "loss")
+        elif player_total > dealer_total:
+            outcomes.append("win")
+        elif player_total < dealer_total:
+            outcomes.append("loss")
+        else:
+            outcomes.append("push")
+    state["hand_outcomes"] = outcomes
+
+    if len(hands) == 1:
+        state["result"] = outcomes[0]
+        if outcomes[0] == "win":
+            state["message"] = "You win!"
+        elif outcomes[0] == "loss":
+            state["message"] = (
+                "Bust! Dealer wins this round."
+                if statuses[0] == "bust" or hand_total(hands[0]) > 21
+                else "Dealer wins this round."
+            )
+        else:
+            state["message"] = "It's a push."
     else:
-        state["result"] = "push"
-        state["message"] = "It's a push."
+        state["result"] = outcomes[0] if all(
+            outcome == outcomes[0] for outcome in outcomes
+        ) else "mixed"
+        state["message"] = "Split results: {}".format(
+            "; ".join(
+                "Hand {}: {}".format(index + 1, outcome)
+                for index, outcome in enumerate(outcomes)
+            )
+        )
     state["phase"] = "finished"
+    return state
+
+
+def split_hand(state: dict) -> dict:
+    if not can_split_hand(state):
+        state["message"] = (
+            "You can split only an opening pair when you can cover the second bet."
+        )
+        return state
+
+    first_card, second_card = state["player"]
+    wager = state["bet_cents"]
+    state["balance_cents"] -= wager
+    _set_balance_flash(state, -wager, "loss")
+    state["bet_cents"] += wager
+    state["table_chips"] = {
+        denomination: count * 2
+        for denomination, count in state["table_chips"].items()
+    }
+    state["player"] = [first_card, _draw_card(state)]
+    state["split_hands"] = [[second_card, _draw_card(state)]]
+    state["hand_bets_cents"] = [wager, wager]
+    state["hand_statuses"] = ["playing", "playing"]
+    state["hand_outcomes"] = []
+    state["active_hand_index"] = 0
+    state["has_split"] = True
+    state["player_blackjack"] = False
+    state["result"] = None
+
+    if first_card["rank"] == "A":
+        state["hand_statuses"] = ["stood", "stood"]
+        return _finish_after_dealer_play(state)
+
+    for index, hand in enumerate(player_hands(state)):
+        if hand_total(hand) == 21:
+            state["hand_statuses"][index] = "stood"
+    if state["hand_statuses"][0] != "playing":
+        return _advance_player_hand(state)
+
+    state["message"] = "Split the pair. Play hand 1."
     return state
 
 
@@ -576,6 +694,12 @@ def new_game_state() -> dict:
         "result": None,
         "message": "Choose an amount and answer a programming question to earn it.",
         "player": [],
+        "split_hands": [],
+        "active_hand_index": 0,
+        "hand_statuses": ["playing"],
+        "hand_bets_cents": [],
+        "hand_outcomes": [],
+        "has_split": False,
         "dealer": [],
         "player_blackjack": False,
         "balance_cents": INITIAL_BALANCE_CENTS,
@@ -719,6 +843,12 @@ def place_bet(state: dict, amount_cents: int) -> dict:
         state["phase"] = "ready"
         state["result"] = None
         state["player"] = []
+        state["split_hands"] = []
+        state["active_hand_index"] = 0
+        state["hand_statuses"] = ["playing"]
+        state["hand_bets_cents"] = []
+        state["hand_outcomes"] = []
+        state["has_split"] = False
         state["dealer"] = []
         state["player_blackjack"] = False
 
@@ -736,6 +866,12 @@ def clear_finished_hand(state: dict) -> dict:
     if state["phase"] != "finished":
         return state
     state["player"] = []
+    state["split_hands"] = []
+    state["active_hand_index"] = 0
+    state["hand_statuses"] = ["playing"]
+    state["hand_bets_cents"] = []
+    state["hand_outcomes"] = []
+    state["has_split"] = False
     state["dealer"] = []
     state["player_blackjack"] = False
     state["cards_exiting"] = False
@@ -760,18 +896,28 @@ def reveal_round_result(state: dict) -> dict:
                 "{}{}".format(card["rank"], card["suit"]) for card in hand
             )
 
+        hands = player_hands(state)
+        player_record = (
+            "{} ({})".format(format_hand(hands[0]), hand_total(hands[0]))
+            if len(hands) == 1
+            else "; ".join(
+                "Hand {}: {} ({})".format(
+                    index + 1, format_hand(hand), hand_total(hand)
+                )
+                for index, hand in enumerate(hands)
+            )
+        )
         state.setdefault("round_history", []).append(
             {
                 "dealer": "{} ({})".format(
                     format_hand(state["dealer"]), hand_total(state["dealer"])
                 ),
-                "player": "{} ({})".format(
-                    format_hand(state["player"]), hand_total(state["player"])
-                ),
+                "player": player_record,
                 "result": {
                     "win": "Win",
                     "loss": "Loss",
                     "push": "Push",
+                    "mixed": "Mixed",
                 }[state["result"]],
             }
         )
@@ -811,7 +957,26 @@ def settle_bet(state: dict) -> dict:
     ):
         return state
 
-    if state["result"] == "push":
+    if state.get("has_split"):
+        stakes = state.get("hand_bets_cents", [])
+        outcomes = state.get("hand_outcomes", [])
+        if len(stakes) != len(outcomes):
+            raise ValueError("Every split hand must have a settled outcome.")
+        payout_cents = 0
+        flash_cents = 0
+        for stake, outcome in zip(stakes, outcomes):
+            if outcome == "win":
+                payout_cents += stake * 2
+                flash_cents += stake
+            elif outcome == "push":
+                payout_cents += stake
+                flash_cents += stake
+            elif outcome != "loss":
+                raise ValueError("Unknown split-hand result: {}".format(outcome))
+        state["balance_cents"] += payout_cents
+        if flash_cents:
+            _set_balance_flash(state, flash_cents, "win")
+    elif state["result"] == "push":
         state["balance_cents"] += state["bet_cents"]
         _set_balance_flash(state, state["bet_cents"], "win")
     elif state["result"] == "win":
@@ -863,6 +1028,12 @@ def start_round(
     state = {
         "shoe": cards,
         "player": [cards.pop(), cards.pop()],
+        "split_hands": [],
+        "active_hand_index": 0,
+        "hand_statuses": ["playing"],
+        "hand_bets_cents": [],
+        "hand_outcomes": [],
+        "has_split": False,
         "dealer": [cards.pop(), cards.pop()],
         "phase": "playing",
         "result": None,
@@ -871,6 +1042,7 @@ def start_round(
         "dealer_deal_ready": False,
         "result_revealed": False,
         "history_recorded": False,
+        "bet_cents": 0,
     }
     if bank_state is not None:
         for key in (
@@ -904,6 +1076,7 @@ def start_round(
             }
             state[key] = bank_state.get(key, defaults.get(key))
 
+    state["hand_bets_cents"] = [state["bet_cents"]]
     player_natural = _is_blackjack(state["player"])
     dealer_natural = _is_blackjack(state["dealer"])
     state["player_blackjack"] = player_natural
@@ -922,20 +1095,24 @@ def start_round(
 
 
 def hit(state: dict) -> dict:
-    if state["phase"] != "playing" or not state.get("dealer_deal_ready", True):
+    if not can_player_act(state):
         return state
-    state["player"].append(_draw_card(state))
-    total = hand_total(state["player"])
+    index = state.get("active_hand_index", 0)
+    hand = active_player_hand(state)
+    hand.append(_draw_card(state))
+    total = hand_total(hand)
     if total > 21:
-        state["phase"] = "finished"
-        state["result"] = "loss"
-        state["message"] = "Bust! Dealer wins this round."
+        _hand_statuses(state)[index] = "bust"
+        return _advance_player_hand(state)
     elif total == 21:
-        _finish_after_dealer_play(state)
+        _hand_statuses(state)[index] = "stood"
+        return _advance_player_hand(state)
     return state
 
 
 def stand(state: dict) -> dict:
-    if state["phase"] == "playing" and state.get("dealer_deal_ready", True):
-        _finish_after_dealer_play(state)
+    if can_player_act(state):
+        index = state.get("active_hand_index", 0)
+        _hand_statuses(state)[index] = "stood"
+        return _advance_player_hand(state)
     return state
