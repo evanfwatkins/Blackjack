@@ -5,22 +5,26 @@ from typing import Dict, List, Optional
 from dash import ALL, Dash, Input, Output, State, ctx, dcc, html
 
 from blackjack import (
+    FUNDING_AMOUNTS,
     clear_bet,
     clear_finished_hand,
+    close_learning_summary,
     clear_round_history,
     commit_bet,
+    answer_funding_question,
     hand_total,
     hand_totals_by_card,
     hit,
     load_balance,
     new_game_state,
+    open_funding_picker,
     place_bet,
     reveal_round_result,
     stand,
     start_round,
 )
 
-app = Dash(__name__, title="Blackjack")
+app = Dash(__name__, title="</CodeBlackJack>")
 server = app.server
 
 COLORS = {
@@ -33,12 +37,14 @@ COLORS = {
 CARD_FLIP_DURATION_MS = 1000
 CARD_DEAL_PAUSE_MS = 250
 CARD_DEAL_INTERVAL_MS = CARD_FLIP_DURATION_MS + CARD_DEAL_PAUSE_MS
+DEALER_CARDS_READY_DELAY_MS = (
+    CARD_DEAL_INTERVAL_MS * 3 + CARD_FLIP_DURATION_MS + 50
+)
 BALANCE_FLASH_DURATION_MS = 5600
 BALANCE_FLASH_STAGGER_MS = 650
-CARD_EXIT_DELAY_MS = (
-    BALANCE_FLASH_DURATION_MS + BALANCE_FLASH_STAGGER_MS + CARD_DEAL_PAUSE_MS
-)
+CARD_EXIT_DELAY_MS = BALANCE_FLASH_DURATION_MS - 600
 CARD_EXIT_DURATION_MS = 900
+initial_game_state = new_game_state()
 
 
 def _card_face(
@@ -202,6 +208,7 @@ def _table(
     player = state["player"]
     dealer = state["dealer"]
     in_round = state["phase"] == "playing"
+    can_act = in_round and state.get("dealer_deal_ready", True)
     dealer_cards = _hand_cards(
         dealer,
         hide_hole_card=in_round,
@@ -251,8 +258,8 @@ def _table(
         dealer_score_label,
         _score_label(f"Total: {player_score}", player_animation_delays or {}),
         html.Span(message, style={"color": message_color}),
-        not in_round,
-        not in_round,
+        not can_act,
+        not can_act,
         "Deal again" if state["phase"] == "finished" else "Deal cards",
         _table_chips(state),
     )
@@ -361,7 +368,201 @@ app.layout = html.Div(
     [
         dcc.Store(
             id="game-state",
-            data=new_game_state(),
+            data=initial_game_state,
+        ),
+        html.Div(
+            [
+                html.Div(
+                    [
+                        html.H2(
+                            "Add to balance",
+                            style={"fontSize": "22px", "margin": "0 0 8px"},
+                        ),
+                        html.Div(
+                            "Choose a reward level to get a matching programming question.",
+                            style={"color": COLORS["muted"], "fontSize": "13px", "lineHeight": "1.5", "marginBottom": "18px"},
+                        ),
+                        html.Div(
+                            [
+                                html.Button(
+                                    [
+                                        html.Strong(
+                                            amount["label"],
+                                            style={"fontSize": "20px"},
+                                        ),
+                                        html.Span(
+                                            amount["level"],
+                                            style={"fontSize": "14px", "color": COLORS["muted"]},
+                                        ),
+                                    ],
+                                    id={
+                                        "type": "funding-amount",
+                                        "value": amount["amount_cents"] // 100,
+                                    },
+                                    n_clicks=0,
+                                    className="funding-amount-button",
+                                )
+                                for amount in FUNDING_AMOUNTS
+                            ],
+                            className="funding-amount-options",
+                        ),
+                    ],
+                    id="funding-amount-panel",
+                    className="question-modal-card",
+                    style={
+                        "display": "block" if initial_game_state["funding_picker_open"] else "none",
+                        "width": "min(100%, 430px)",
+                        "padding": "26px",
+                        "borderRadius": "14px",
+                        "border": "1px solid #ffffff24",
+                        "background": "#111a17",
+                        "boxShadow": "0 18px 60px #000000aa",
+                    },
+                ),
+                html.Div(
+                    [
+                        html.Div(
+                            id="question-topic",
+                            children="",
+                            style={"color": COLORS["gold"], "fontSize": "11px", "fontWeight": "700", "letterSpacing": "1.5px", "marginBottom": "10px"},
+                        ),
+                        html.H2(
+                            "Answer to earn",
+                            id="question-reward",
+                            style={"fontSize": "22px", "margin": "0 0 10px"},
+                        ),
+                        html.Div(
+                            id="question-prompt",
+                            children="",
+                            style={"fontSize": "15px", "lineHeight": "1.5", "marginBottom": "12px"},
+                        ),
+                        dcc.RadioItems(
+                            id="question-answer",
+                            options=[],
+                            value=None,
+                            labelStyle={"display": "block", "padding": "8px 0", "cursor": "pointer"},
+                            inputStyle={"marginRight": "9px"},
+                        ),
+                        html.Div(
+                            id="question-feedback",
+                            style={"minHeight": "22px", "color": "#ff9b9b", "fontSize": "13px"},
+                        ),
+                        html.Div(
+                            id="question-hint",
+                            className="question-hint",
+                            style={"display": "none"},
+                        ),
+                        html.Button(
+                            "Submit answer",
+                            id="submit-question-button",
+                            n_clicks=0,
+                            className="deal-button",
+                            style={"width": "100%", "marginTop": "8px"},
+                        ),
+                    ],
+                    id="question-panel",
+                    className="question-modal-card",
+                    style={
+                        "display": "block" if initial_game_state["question_open"] else "none",
+                        "width": "min(100%, 560px)",
+                        "padding": "26px",
+                        "borderRadius": "14px",
+                        "border": "1px solid #ffffff24",
+                        "background": "#111a17",
+                        "boxShadow": "0 18px 60px #000000aa",
+                    },
+                )
+            ],
+            id="question-modal",
+            role="dialog",
+            **{"aria-modal": "true", "aria-labelledby": "question-topic"},
+            style={
+                "position": "fixed",
+                "inset": "0",
+                "zIndex": "10",
+                "display": "flex"
+                if initial_game_state["funding_picker_open"]
+                or initial_game_state["question_open"]
+                else "none",
+                "alignItems": "center",
+                "justifyContent": "center",
+                "padding": "20px",
+                "background": "#000000b8",
+            },
+        ),
+        html.Div(
+            [
+                html.Div(
+                    [
+                        html.Div(
+                            id="learning-summary-topic",
+                            style={"color": COLORS["gold"], "fontSize": "11px", "fontWeight": "700", "letterSpacing": "1.5px", "marginBottom": "10px"},
+                        ),
+                        html.H2(
+                            "Quick learning summary",
+                            id="learning-summary-heading",
+                            style={"fontSize": "22px", "margin": "0 0 14px"},
+                        ),
+                        html.Div(
+                            id="learning-summary-question",
+                            style={"fontSize": "15px", "lineHeight": "1.5", "marginBottom": "12px"},
+                        ),
+                        html.Div(
+                            [
+                                html.Strong("Correct answer: "),
+                                html.Span(id="learning-summary-answer"),
+                            ],
+                            style={"marginBottom": "10px", "lineHeight": "1.5"},
+                        ),
+                        html.Div(
+                            [
+                                html.Strong("Context: "),
+                                html.Span(id="learning-summary-context"),
+                            ],
+                            style={"color": COLORS["muted"], "fontSize": "13px", "lineHeight": "1.5", "marginBottom": "14px"},
+                        ),
+                        html.Div(
+                            [
+                                html.Strong("Source: "),
+                                html.A(
+                                    id="learning-summary-source",
+                                    children="",
+                                    href="",
+                                    target="_blank",
+                                    rel="noopener noreferrer",
+                                ),
+                            ],
+                            style={"fontSize": "13px", "marginBottom": "14px"},
+                        ),
+                        html.Div(
+                            id="learning-summary-reward",
+                            style={"color": "#58d68d", "fontWeight": "700", "marginBottom": "16px"},
+                        ),
+                        html.Button(
+                            "Close and continue",
+                            id="close-learning-summary",
+                            n_clicks=0,
+                            className="deal-button",
+                            style={"width": "100%"},
+                        ),
+                    ],
+                    className="question-modal-card",
+                    style={"width": "min(100%, 560px)", "padding": "26px", "borderRadius": "14px", "border": "1px solid #ffffff24", "background": "#111a17", "boxShadow": "0 18px 60px #000000aa"},
+                )
+            ],
+            id="learning-summary-modal",
+            role="dialog",
+            **{"aria-modal": "true", "aria-labelledby": "learning-summary-heading"},
+            style={
+                "position": "fixed",
+                "inset": "0",
+                "zIndex": "20",
+                "display": "none",
+                "alignItems": "center",
+                "justifyContent": "center",
+                "padding": "20px",
+                "background": "#000000b8",
+            },
         ),
         dcc.Interval(
             id="card-exit-timer",
@@ -381,12 +582,18 @@ app.layout = html.Div(
             n_intervals=0,
             disabled=True,
         ),
+        dcc.Interval(
+            id="dealer-deal-ready-timer",
+            interval=DEALER_CARDS_READY_DELAY_MS,
+            n_intervals=0,
+            disabled=True,
+        ),
         html.Main(
             [
                 html.Div(
                     [
                         html.H1(
-                            "Blackjack",
+                            "</CodeBlackJack>",
                             style={
                                 "fontSize": "28px",
                                 "letterSpacing": "-0.5px",
@@ -449,7 +656,7 @@ app.layout = html.Div(
                             [
                                 html.Div(
                                     id="round-message",
-                                    children="Choose chips to set your bet.",
+                                    children="Answer a question to earn your first $100.",
                                     className="round-message",
                                 ),
                                 html.Div(
@@ -510,7 +717,7 @@ app.layout = html.Div(
                                 html.Div(
                                     [
                                         html.Span("Balance", style={"color": COLORS["muted"], "fontSize": "13px"}),
-                                        html.Span(id="balance-value", children="$200", style={"fontSize": "19px", "fontWeight": "700"}),
+                                        html.Span(id="balance-value", children="$0", style={"fontSize": "19px", "fontWeight": "700"}),
                                         html.Div(id="balance-flash", className="balance-flash"),
                                     ],
                                     className="bank-row",
@@ -523,33 +730,20 @@ app.layout = html.Div(
                                     className="bank-row",
                                 ),
                                 html.Div(
-                                    [
-                                        html.Div(
+                                    html.Div(
+                                        html.Button(
                                             "ADD TO BALANCE",
-                                            style={
-                                                "fontSize": "10px",
-                                                "letterSpacing": "1px",
-                                                "color": COLORS["muted"],
-                                                "margin": "14px 0 9px",
-                                            },
+                                            id="add-funds-button",
+                                            n_clicks=0,
+                                            className="load-chip add-funds-trigger",
                                         ),
-                                        html.Div(
-                                            [
-                                                html.Button(
-                                                    "+{:,.0f}".format(amount),
-                                                    id={"type": "load-funds", "value": amount},
-                                                    n_clicks=0,
-                                                    className="load-chip",
-                                                )
-                                                for amount in (5, 10, 25, 50, 100)
-                                            ],
-                                            id="balance-loaders",
-                                            className="load-chip-grid",
-                                        ),
-                                    ],
+                                        id="balance-loaders",
+                                        className="load-chip-grid",
+                                        style={"display": "block"},
+                                    ),
                                     id="balance-load-section",
                                     className="balance-load-section",
-                                    style={"display": "none"},
+                                    style={"display": "block"},
                                 ),
                             ],
                             className="bank-panel",
@@ -694,6 +888,11 @@ app.index_string = """<!DOCTYPE html>
       .balance-load-section { border-top: 1px solid #ffffff14; margin-top: 4px; }
       .load-chip-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
       .load-chip { min-width: 0; padding: 7px 3px; border: 1px solid #ffffff20; background: #22342b; color: #f2f5ef; font-size: 11px; }
+      .add-funds-trigger { width: 100%; margin-top: 14px; }
+      .funding-amount-options { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; }
+      .funding-amount-button { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; padding: 12px; border: 1px solid #ffffff24; background: #22342b; color: #f2f5ef; text-align: left; }
+      .question-hint { margin: 4px 0 12px; padding: 9px 11px; border-left: 2px solid #d9bd78; border-radius: 4px; background: #d9bd7814; color: #e6d7ac; font-size: 12px; line-height: 1.45; }
+      .question-modal-card { transform-origin: center; animation: question-expand 450ms cubic-bezier(.16, 1, .3, 1) both; }
       .betting-panel { background: #111a17; border: 1px solid #ffffff14; border-radius: 14px; padding: 18px; margin-top: 0; }
       .bet-chip-row { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; margin: 18px 0; }
       .bet-chip-button { min-width: 0; padding: 0; background: transparent; border: 0; }
@@ -728,6 +927,36 @@ app.index_string = """<!DOCTYPE html>
         .bet-chip { width: 46px; height: 46px; }
         .game-controls button, .bet-actions button { padding: 9px 16px; }
       }
+      @media (max-height: 820px) {
+        main { padding-bottom: 8px !important; }
+        .game-heading { margin: 4px 0 6px; }
+        .game-heading h1 { font-size: 24px !important; margin-bottom: 4px !important; }
+        .table-stage { margin-bottom: 8px; }
+        .table-felt { min-height: 0 !important; padding: 8px 18px !important; }
+        .table-hands { grid-template-rows: 88px 18px 88px; }
+        .hand-area { height: 80px !important; gap: 6px; margin: 0 !important; }
+        .playing-card { width: 60px !important; height: 84px !important; }
+        .card-front > div:first-child { font-size: 17px !important; }
+        .card-front > div:last-child { font-size: 20px !important; }
+        .table-bet-area { gap: 6px; padding: 6px 0 0; }
+        .round-message { font-size: 15px; line-height: 1.2; }
+        .table-chip-pile { gap: 6px; }
+        .table-chip { width: 34px; height: 34px; font-size: 8px; }
+        .game-controls { margin: 6px 0 !important; }
+        .game-controls button { padding: 7px 12px; }
+        .bottom-panels { gap: 8px; }
+        .bank-panel { padding: 10px 12px; }
+        .bank-panel > div:first-child { margin-bottom: 2px !important; }
+        .bank-row { gap: 3px; padding: 5px 0; }
+        .balance-load-section { margin-top: 1px; }
+        .add-funds-trigger { margin-top: 5px; padding: 8px 10px; }
+        .betting-panel { padding: 10px 12px; }
+        .bet-chip-row { gap: 6px; margin: 6px 0; }
+        .bet-chip { width: 40px; height: 40px; font-size: 10px; }
+        .bet-actions button { padding: 7px 12px; }
+        .history-panel { margin-top: 8px; padding: 8px 12px; }
+        .history-content { margin: 6px 0; }
+      }
       @keyframes deal-arrive {
         0% { opacity: 0; transform: translateY(-18px) scale(.96); }
         55% { opacity: 1; }
@@ -761,6 +990,10 @@ app.index_string = """<!DOCTYPE html>
         70% { opacity: 1; }
         100% { opacity: 0; }
       }
+      @keyframes question-expand {
+        0% { opacity: 0; transform: scale(.01); }
+        100% { opacity: 1; transform: scale(1); }
+      }
       @keyframes sweep-away {
         0% { opacity: 1; transform: translate(0, 0) scale(1) rotate(0); }
         100% { opacity: 0; transform: translate(42vw, -22vh) scale(.08) rotate(24deg); }
@@ -787,7 +1020,7 @@ app.index_string = """<!DOCTYPE html>
         .bottom-panels { grid-template-columns: minmax(0, 1fr); gap: 14px; }
       }
       @media (prefers-reduced-motion: reduce) {
-        .deal-flip, .deal-flip .card-inner, .reveal-flip, .reveal-flip .card-inner, .balance-flash-value, .card-sweep, .score-reveal { animation-duration: 1ms !important; animation-delay: 0ms !important; }
+        .deal-flip, .deal-flip .card-inner, .reveal-flip, .reveal-flip .card-inner, .balance-flash-value, .card-sweep, .score-reveal, .question-modal-card { animation-duration: 1ms !important; animation-delay: 0ms !important; }
       }
     </style>
   </head>
@@ -825,21 +1058,46 @@ app.index_string = """<!DOCTYPE html>
     Output("card-sweep-timer", "disabled"),
     Output("dealer-result-timer", "interval"),
     Output("dealer-result-timer", "disabled"),
+    Output("dealer-deal-ready-timer", "disabled"),
     Output("card-exit-timer", "interval"),
     Output("transaction-history-list", "children"),
     Output("history-summary", "children"),
     Output("clear-history-button", "disabled"),
+    Output("question-modal", "style"),
+    Output("question-topic", "children"),
+    Output("question-prompt", "children"),
+    Output("question-answer", "options"),
+    Output("question-answer", "value"),
+    Output("question-feedback", "children"),
+    Output("funding-amount-panel", "style"),
+    Output("question-panel", "style"),
+    Output("question-reward", "children"),
+    Output("question-hint", "children"),
+    Output("question-hint", "style"),
+    Output("learning-summary-modal", "style"),
+    Output("learning-summary-topic", "children"),
+    Output("learning-summary-question", "children"),
+    Output("learning-summary-answer", "children"),
+    Output("learning-summary-context", "children"),
+    Output("learning-summary-reward", "children"),
+    Output("learning-summary-source", "children"),
+    Output("learning-summary-source", "href"),
     Input("deal-button", "n_clicks"),
     Input("hit-button", "n_clicks"),
     Input("stand-button", "n_clicks"),
     Input("clear-bet-button", "n_clicks"),
     Input({"type": "bet-chip", "value": ALL}, "n_clicks"),
-    Input({"type": "load-funds", "value": ALL}, "n_clicks"),
+    Input("add-funds-button", "n_clicks"),
+    Input({"type": "funding-amount", "value": ALL}, "n_clicks"),
+    Input("submit-question-button", "n_clicks"),
+    Input("close-learning-summary", "n_clicks"),
     Input("card-exit-timer", "n_intervals"),
     Input("card-sweep-timer", "n_intervals"),
     Input("dealer-result-timer", "n_intervals"),
+    Input("dealer-deal-ready-timer", "n_intervals"),
     Input("clear-history-button", "n_clicks"),
     State("game-state", "data"),
+    State("question-answer", "value"),
     prevent_initial_call=True,
 )
 def play_round(
@@ -848,12 +1106,17 @@ def play_round(
     stand_clicks: int,
     clear_clicks: int,
     bet_chip_clicks: list,
-    load_funds_clicks: list,
+    add_funds_clicks: int,
+    funding_amount_clicks: list,
+    submit_question_clicks: int,
+    close_learning_summary_clicks: int,
     card_exit_intervals: int,
     card_sweep_intervals: int,
     dealer_result_intervals: int,
+    dealer_deal_ready_intervals: int,
     clear_history_clicks: int,
     state: dict,
+    question_answer: Optional[str],
 ) -> tuple:
     action = ctx.triggered_id
     player_animation_delays = {}
@@ -866,6 +1129,9 @@ def play_round(
         state["phase"] != "finished" or not state.get("cards_exiting", False)
     )
     result_timer_disabled = True
+    dealer_deal_ready_timer_disabled = (
+        state["phase"] != "playing" or state.get("dealer_deal_ready", True)
+    )
     result_timer_interval = 1000
     exit_timer_interval = CARD_EXIT_DELAY_MS
 
@@ -880,15 +1146,32 @@ def play_round(
     elif action == "dealer-result-timer":
         state = reveal_round_result(state)
         result_timer_disabled = True
+    elif action == "dealer-deal-ready-timer":
+        state["dealer_deal_ready"] = True
+        dealer_deal_ready_timer_disabled = True
     elif action == "clear-history-button":
         state = clear_round_history(state)
+    elif action == "add-funds-button":
+        state = open_funding_picker(state)
+        question_answer = None
+    elif isinstance(action, dict) and action.get("type") == "funding-amount":
+        state = load_balance(state, int(action["value"]) * 100)
+        question_answer = None
+    elif action == "submit-question-button":
+        state = answer_funding_question(state, question_answer)
+        question_answer = None
+    elif action == "close-learning-summary":
+        state = close_learning_summary(state)
     elif action == "deal-button":
-        if state["wager_settled"] or state["bet_cents"] <= 0:
+        if state.get("summary_open"):
+            state["message"] = "Close the learning summary before dealing."
+        elif state["wager_settled"] or state["bet_cents"] <= 0:
             state["message"] = "Choose at least one chip before dealing."
         else:
             shoe = state.get("shoe")
             state = commit_bet(state)
             state = start_round(shoe, state)
+            dealer_deal_ready_timer_disabled = state["phase"] != "playing"
             player_animation_delays = {
                 0: 0,
                 1: CARD_DEAL_INTERVAL_MS,
@@ -899,8 +1182,6 @@ def play_round(
             }
     elif isinstance(action, dict) and action.get("type") == "bet-chip":
         state = place_bet(state, int(action["value"]) * 100)
-    elif isinstance(action, dict) and action.get("type") == "load-funds":
-        state = load_balance(state, int(action["value"]) * 100)
     elif action == "clear-bet-button":
         state = clear_bet(state)
     elif action == "hit-button":
@@ -954,7 +1235,59 @@ def play_round(
         exit_timer_interval = state.get("card_exit_delay_ms", CARD_EXIT_DELAY_MS)
 
     in_round = state["phase"] == "playing"
+    can_add_funds = state["balance_cents"] == 0 and not in_round
     history = state.get("round_history", [])
+    question = state.get("current_question") or {}
+    summary = state.get("learning_summary") or {}
+    amount = next(
+        (
+            option
+            for option in FUNDING_AMOUNTS
+            if option["amount_cents"] == state.get("funding_amount_cents")
+        ),
+        None,
+    )
+    question_modal_style = {
+        "position": "fixed",
+        "inset": "0",
+        "zIndex": "10",
+        "display": "flex"
+        if state.get("question_open") or state.get("funding_picker_open")
+        else "none",
+        "alignItems": "center",
+        "justifyContent": "center",
+        "padding": "20px",
+        "background": "#000000b8",
+    }
+    funding_amount_panel_style = {
+        "display": "block" if state.get("funding_picker_open") else "none",
+        "width": "min(100%, 430px)",
+        "padding": "26px",
+        "borderRadius": "14px",
+        "border": "1px solid #ffffff24",
+        "background": "#111a17",
+        "boxShadow": "0 18px 60px #000000aa",
+    }
+    question_panel_style = {
+        "display": "block" if state.get("question_open") else "none",
+        "width": "min(100%, 560px)",
+        "padding": "26px",
+        "borderRadius": "14px",
+        "border": "1px solid #ffffff24",
+        "background": "#111a17",
+        "boxShadow": "0 18px 60px #000000aa",
+    }
+    hint_visible = state.get("question_attempts", 0) >= 2 and bool(question)
+    learning_summary_style = {
+        "position": "fixed",
+        "inset": "0",
+        "zIndex": "20",
+        "display": "flex" if state.get("summary_open") else "none",
+        "alignItems": "center",
+        "justifyContent": "center",
+        "padding": "20px",
+        "background": "#000000b8",
+    }
     return (
         state,
         *_table(
@@ -967,20 +1300,48 @@ def play_round(
         _balance_flash(state),
         _format_money(state["bet_cents"]),
         {"display": "none"} if state["phase"] == "finished" else {},
-        {"display": "none"} if in_round else {},
-        {}
-        if state["balance_cents"] <= 500 and state["bet_cents"] == 0
-        else {"display": "none"},
+        {} if can_add_funds else {"display": "none"},
+        {} if can_add_funds else {"display": "none"},
         state["phase"] != "ready" or state["wager_settled"],
         in_round or state["wager_settled"] or state["bet_cents"] <= 0,
         exit_timer_disabled,
         sweep_timer_disabled,
         result_timer_interval,
         result_timer_disabled,
+        dealer_deal_ready_timer_disabled,
         exit_timer_interval,
         _transaction_history(state),
         "Transaction history ({})".format(len(history)),
         not history,
+        question_modal_style,
+        question.get("topic", ""),
+        question.get("prompt", ""),
+        question.get("options", []),
+        question_answer if state.get("question_open") else None,
+        state.get("question_feedback", ""),
+        funding_amount_panel_style,
+        question_panel_style,
+        "Answer correctly to earn {}".format(
+            _format_money(amount["amount_cents"])
+        )
+        if amount
+        else "Answer to earn",
+        "Hint: {}".format(question.get("hint", "")) if hint_visible else "",
+        {"display": "block"} if hint_visible else {"display": "none"},
+        learning_summary_style,
+        "{} · {} · {}".format(
+            summary.get("topic", ""),
+            summary.get("level", ""),
+            summary.get("reward", ""),
+        )
+        if summary
+        else "",
+        summary.get("prompt", ""),
+        summary.get("answer", ""),
+        summary.get("hint", ""),
+        "You earned {}.".format(summary.get("reward", "")) if summary else "",
+        summary.get("source", {}).get("label", ""),
+        summary.get("source", {}).get("url", ""),
     )
 
 
