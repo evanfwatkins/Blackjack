@@ -242,7 +242,7 @@ ADDITIONAL_FUNDING_QUESTIONS = (
     (1_000, "Java", "Which operator assigns a value to a variable?", ("==", "=", "!=", "<="), "B", "One of these checks equality; the simpler one stores a value."),
     (1_000, "Python", "Which pair of brackets creates a list?", ("{}", "[]", "()", "<>"), "B", "The same brackets are used to access an item by index."),
     (1_000, "Python", "Which built-in function displays text?", ("show()", "write()", "print()", "output()"), "C", "It has the same name as a common classroom action."),
-    (1_000, "Python", "What is the value of 2 + 3?", ("23", "5", "6", "2 + 3"), "B", "The plus operator adds these two numbers."),
+    (1_000, "Python", "Complete `positive = ...` to keep only positive values from `numbers`.", ("[number for number in numbers if number > 0]", "[number for number in numbers if number < 0]", "[number > 0 for number in numbers]", "numbers.filter(number > 0)"), "A", "In a list comprehension, put each retained value before `for` and the filter after `if`."),
     (1_000, "Python", "Which value represents true in Python?", ("TRUE", "True", "true", "1"), "B", "Python capitalizes the first letter of this boolean value."),
     (1_000, "Python", "Which character begins a Python comment?", ("//", "#", "/*", "--"), "B", "It is also commonly used in hashtags."),
     (1_000, "SQL", "Which symbol selects every column in a table?", ("*", "%", "ALL()", "COLUMNS"), "A", "This symbol is often called a wildcard."),
@@ -576,6 +576,12 @@ def can_player_act(state: dict) -> bool:
     return 0 <= index < len(statuses) and statuses[index] == "playing"
 
 
+def can_hit_or_stand(state: dict) -> bool:
+    return can_player_act(state) and (
+        not state.get("split_testing_mode") or state.get("has_split")
+    )
+
+
 def can_split_hand(state: dict) -> bool:
     if (
         not can_player_act(state)
@@ -700,6 +706,7 @@ def new_game_state() -> dict:
         "hand_bets_cents": [],
         "hand_outcomes": [],
         "has_split": False,
+        "split_testing_mode": False,
         "dealer": [],
         "player_blackjack": False,
         "balance_cents": INITIAL_BALANCE_CENTS,
@@ -834,6 +841,15 @@ def place_bet(state: dict, amount_cents: int) -> dict:
         return state
     if amount_cents > state["balance_cents"] - state["bet_cents"]:
         state["message"] = "Not enough balance for that chip."
+        return state
+    if (
+        state.get("split_testing_mode")
+        and state["bet_cents"] + amount_cents > state["balance_cents"] // 2
+    ):
+        state["message"] = (
+            "Split testing needs enough balance for two equal wagers. "
+            "Lower your bet or add funds."
+        )
         return state
     if state["wager_settled"]:
         state["bet_cents"] = 0
@@ -1022,22 +1038,47 @@ def commit_bet(state: dict) -> dict:
 
 
 def start_round(
-    shoe: Optional[List[Card]] = None, bank_state: Optional[dict] = None
+    shoe: Optional[List[Card]] = None,
+    bank_state: Optional[dict] = None,
+    split_testing: bool = False,
 ) -> dict:
     cards = shoe if shoe and len(shoe) >= 15 else new_shoe()
+    split_testing = split_testing or bool(
+        bank_state and bank_state.get("split_testing_mode")
+    )
+    if split_testing:
+        matching_eights = [
+            index for index, card in enumerate(cards) if card["rank"] == "8"
+        ]
+        if len(matching_eights) < 2:
+            cards = new_shoe()
+            matching_eights = [
+                index for index, card in enumerate(cards) if card["rank"] == "8"
+            ]
+        player = []
+        for _ in range(2):
+            player.append(cards.pop(matching_eights[-1]))
+            matching_eights.pop()
+    else:
+        player = [cards.pop(), cards.pop()]
     state = {
         "shoe": cards,
-        "player": [cards.pop(), cards.pop()],
+        "player": player,
         "split_hands": [],
         "active_hand_index": 0,
         "hand_statuses": ["playing"],
         "hand_bets_cents": [],
         "hand_outcomes": [],
         "has_split": False,
+        "split_testing_mode": split_testing,
         "dealer": [cards.pop(), cards.pop()],
         "phase": "playing",
         "result": None,
-        "message": "Your move. Hit or stand?",
+        "message": (
+            "Split the pair to begin playing."
+            if split_testing
+            else "Your move. Hit or stand?"
+        ),
         "player_blackjack": False,
         "dealer_deal_ready": False,
         "result_revealed": False,
@@ -1080,7 +1121,7 @@ def start_round(
     player_natural = _is_blackjack(state["player"])
     dealer_natural = _is_blackjack(state["dealer"])
     state["player_blackjack"] = player_natural
-    if player_natural or dealer_natural:
+    if player_natural or (dealer_natural and not split_testing):
         state["phase"] = "finished"
         if player_natural and dealer_natural:
             state["result"] = "push"
@@ -1095,7 +1136,7 @@ def start_round(
 
 
 def hit(state: dict) -> dict:
-    if not can_player_act(state):
+    if not can_hit_or_stand(state):
         return state
     index = state.get("active_hand_index", 0)
     hand = active_player_hand(state)
@@ -1111,7 +1152,7 @@ def hit(state: dict) -> dict:
 
 
 def stand(state: dict) -> dict:
-    if can_player_act(state):
+    if can_hit_or_stand(state):
         index = state.get("active_hand_index", 0)
         _hand_statuses(state)[index] = "stood"
         return _advance_player_hand(state)

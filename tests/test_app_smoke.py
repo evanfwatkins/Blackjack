@@ -1,6 +1,6 @@
 import unittest
 
-from app import app
+from app import _table, app
 from blackjack import new_game_state
 
 
@@ -23,8 +23,7 @@ class DashSmokeTests(unittest.TestCase):
                 "id": item["id"],
                 "property": item["property"],
                 "value": (
-                    1
-                    if item["id"] == changed_id
+                    1 if item["id"] == changed_id
                     else [] if "ALL" in item["id"] else None
                 ),
             }
@@ -114,6 +113,119 @@ class DashSmokeTests(unittest.TestCase):
         )
 
         self.assertEqual(result["split-button"]["style"]["display"], "inline-block")
+
+    def test_dealing_with_split_testing_uses_the_testing_pair(self) -> None:
+        state = new_game_state()
+        state.update(
+            {
+                "balance_cents": 2000,
+                "bet_cents": 1000,
+                "table_chips": {"1000": 1},
+                "wager_settled": False,
+                "shoe": (
+                    [{"rank": "2", "suit": "♠"} for _ in range(13)]
+                    + [
+                        {"rank": "A", "suit": "♠"},
+                        {"rank": "K", "suit": "♠"},
+                        {"rank": "8", "suit": "♥"},
+                        {"rank": "8", "suit": "♣"},
+                    ]
+                ),
+                "split_testing_mode": True,
+            }
+        )
+
+        result = self.trigger_callback(state, "deal-button.n_clicks")
+        dealt_player = result["game-state"]["data"]["player"]
+
+        self.assertEqual([item["rank"] for item in dealt_player], ["8", "8"])
+
+    def test_split_testing_wager_cannot_leave_split_unaffordable(self) -> None:
+        state = new_game_state()
+        state.update(
+            {
+                "balance_cents": 1000,
+                "bet_cents": 1000,
+                "table_chips": {"1000": 1},
+                "wager_settled": False,
+                "split_testing_mode": True,
+            }
+        )
+
+        result = self.trigger_callback(state, "deal-button.n_clicks")
+        updated_state = result["game-state"]["data"]
+
+        self.assertEqual(updated_state["phase"], "ready")
+        self.assertEqual(updated_state["player"], [])
+        self.assertIn("two equal wagers", updated_state["message"])
+
+    def test_split_button_appears_after_deal_animation_in_testing_mode(self) -> None:
+        state = new_game_state()
+        state.update(
+            {
+                "phase": "playing",
+                "player": [
+                    {"rank": "8", "suit": "♠"},
+                    {"rank": "8", "suit": "♥"},
+                ],
+                "dealer": [
+                    {"rank": "6", "suit": "♣"},
+                    {"rank": "K", "suit": "♦"},
+                ],
+                "dealer_deal_ready": False,
+                "split_testing_mode": True,
+                "balance_cents": 1000,
+                "bet_cents": 1000,
+                "table_chips": {"1000": 1},
+                "wager_settled": False,
+                "wager_debited": True,
+            }
+        )
+
+        result = self.trigger_callback(
+            state, "dealer-deal-ready-timer.n_intervals"
+        )
+
+        self.assertEqual(
+            result["split-button"]["style"]["display"], "inline-block"
+        )
+        self.assertTrue(result["hit-button"]["disabled"])
+        self.assertTrue(result["stand-button"]["disabled"])
+
+    def test_split_hand_labels_include_each_total_and_status(self) -> None:
+        state = new_game_state()
+        state.update(
+            {
+                "phase": "playing",
+                "player": [
+                    {"rank": "9", "suit": "♠"},
+                    {"rank": "7", "suit": "♥"},
+                ],
+                "split_hands": [
+                    [
+                        {"rank": "5", "suit": "♣"},
+                        {"rank": "9", "suit": "♦"},
+                    ]
+                ],
+                "active_hand_index": 0,
+                "hand_statuses": ["playing", "playing"],
+                "dealer": [
+                    {"rank": "6", "suit": "♣"},
+                    {"rank": "K", "suit": "♦"},
+                ],
+                "dealer_deal_ready": True,
+            }
+        )
+
+        player_cards = _table(state)[1]
+        labels = [
+            hand.children[0].children for hand in player_cards.children
+        ]
+
+        self.assertEqual(
+            labels,
+            ["Hand One: 16 - Active", "Hand Two: 14 - Up next"],
+        )
 
     def test_split_button_callback_charges_and_stores_both_hands(self) -> None:
         state = new_game_state()

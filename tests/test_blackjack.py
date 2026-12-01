@@ -7,6 +7,7 @@ from blackjack import (
     FUNDING_AMOUNTS,
     FUNDING_QUESTIONS,
     answer_funding_question,
+    can_hit_or_stand,
     can_split_hand,
     clear_bet,
     clear_finished_hand,
@@ -69,6 +70,45 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(len(state["dealer"]), 2)
         self.assertEqual(len(state["shoe"]), 12)
         self.assertEqual(state["bet_cents"], 0)
+
+    def test_split_testing_deals_a_pair_and_requires_splitting_first(self) -> None:
+        bank_state = funded_game_state()
+        bank_state.update(
+            {
+                "bet_cents": 1000,
+                "wager_debited": True,
+                "wager_settled": False,
+                "balance_cents": FUNDED_BALANCE_CENTS - 1000,
+            }
+        )
+        shoe = (
+            [card("2")] * 13
+            + [card("A"), card("K"), card("8", "♥"), card("8", "♣")]
+        )
+
+        state = start_round(shoe, bank_state, split_testing=True)
+
+        self.assertEqual([item["rank"] for item in state["player"]], ["8", "8"])
+        self.assertEqual(state["phase"], "playing")
+        self.assertTrue(state["split_testing_mode"])
+        self.assertFalse(can_hit_or_stand(state))
+        state["dealer_deal_ready"] = True
+        player_before_split = list(state["player"])
+        hit(state)
+        stand(state)
+        self.assertEqual(state["player"], player_before_split)
+        self.assertTrue(can_split_hand(state))
+
+        split_hand(state)
+
+        self.assertTrue(can_hit_or_stand(state))
+
+    def test_split_testing_reshuffles_if_no_pair_of_eights_remains(self) -> None:
+        fresh_shoe = [card("8", "♥"), card("8", "♣")] + [card("2")] * 15
+        with patch("blackjack.new_shoe", return_value=fresh_shoe):
+            state = start_round([card("2")] * 15, split_testing=True)
+
+        self.assertEqual([item["rank"] for item in state["player"]], ["8", "8"])
 
     def test_hit_busts_and_finishes_round(self) -> None:
         state = {
@@ -212,6 +252,19 @@ class BettingTests(unittest.TestCase):
         self.assertTrue(state["funding_picker_open"])
         self.assertFalse(state["question_open"])
 
+    def test_split_testing_bets_leave_balance_for_the_second_wager(self) -> None:
+        state = funded_game_state()
+        state["split_testing_mode"] = True
+
+        place_bet(state, FUNDED_BALANCE_CENTS)
+
+        self.assertEqual(state["bet_cents"], 0)
+        self.assertIn("two equal wagers", state["message"])
+
+        place_bet(state, FUNDED_BALANCE_CENTS // 2)
+
+        self.assertEqual(state["bet_cents"], FUNDED_BALANCE_CENTS // 2)
+
     def test_incorrect_answers_keep_question_and_reveal_hint_after_two(self) -> None:
         state = new_game_state()
         load_balance(state, 10_000)
@@ -282,6 +335,30 @@ class BettingTests(unittest.TestCase):
                         question["answer"],
                         [option["value"] for option in question["options"]],
                     )
+
+    def test_beginner_question_uses_a_python_coding_task_not_arithmetic(self) -> None:
+        beginner_questions = [
+            question
+            for question in FUNDING_QUESTIONS
+            if question["amount_cents"] == 1_000
+        ]
+        prompts = [question["prompt"] for question in beginner_questions]
+        coding_question = next(
+            question
+            for question in beginner_questions
+            if "keep only positive values" in question["prompt"]
+        )
+
+        self.assertNotIn("What is the value of 2 + 3?", prompts)
+        self.assertTrue(
+            any(
+                option["label"].endswith(
+                    "[number for number in numbers if number > 0]"
+                )
+                for option in coding_question["options"]
+            )
+        )
+        self.assertEqual(coding_question["answer"], "A")
 
     def test_summary_must_be_closed_before_betting(self) -> None:
         state = new_game_state()

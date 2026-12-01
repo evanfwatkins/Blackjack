@@ -13,7 +13,7 @@ from blackjack import (
     clear_round_history,
     commit_bet,
     answer_funding_question,
-    can_player_act,
+    can_hit_or_stand,
     can_split_hand,
     hand_total,
     hand_totals_by_card,
@@ -216,7 +216,7 @@ def _table(
     active_hand = active_player_hand(state)
     dealer = state["dealer"]
     in_round = state["phase"] == "playing"
-    can_act = can_player_act(state)
+    can_use_standard_actions = can_hit_or_stand(state)
     dealer_cards = _hand_cards(
         dealer,
         hide_hole_card=in_round,
@@ -227,6 +227,7 @@ def _table(
     if len(hands) > 1:
         statuses = state.get("hand_statuses", [])
         outcomes = state.get("hand_outcomes", [])
+        hand_numbers = ("One", "Two")
         hand_views = []
         for index, hand in enumerate(hands):
             animation_delays = (player_hand_animation_delays or {}).get(index)
@@ -246,7 +247,13 @@ def _table(
                 html.Div(
                     [
                         html.Div(
-                            "Hand {} · {}".format(index + 1, hand_status),
+                            "Hand {}: {} - {}".format(
+                                hand_numbers[index]
+                                if index < len(hand_numbers)
+                                else index + 1,
+                                hand_total(hand),
+                                hand_status,
+                            ),
                             className="split-hand-label",
                         ),
                         html.Div(
@@ -315,17 +322,17 @@ def _table(
         dealer_score_label,
         _score_label(f"Total: {player_score}", active_player_animation_delays),
         html.Span(message, style={"color": message_color}),
-        not can_act,
-        not can_act,
+        not can_use_standard_actions,
+        not can_use_standard_actions,
         {
-            "background": "#f28c28" if can_act else "#22342b",
-            "color": "#1c211a" if can_act else COLORS["text"],
-            "border": "1px solid #ffb05a" if can_act else "1px solid #ffffff28",
+            "background": "#f28c28" if can_use_standard_actions else "#22342b",
+            "color": "#1c211a" if can_use_standard_actions else COLORS["text"],
+            "border": "1px solid #ffb05a" if can_use_standard_actions else "1px solid #ffffff28",
         },
         {
-            "background": "#f28c28" if can_act else "#22342b",
-            "color": "#1c211a" if can_act else COLORS["text"],
-            "border": "1px solid #ffb05a" if can_act else "1px solid #ffffff28",
+            "background": "#f28c28" if can_use_standard_actions else "#22342b",
+            "color": "#1c211a" if can_use_standard_actions else COLORS["text"],
+            "border": "1px solid #ffb05a" if can_use_standard_actions else "1px solid #ffffff28",
         },
         {
             "display": "inline-block" if can_split_hand(state) else "none",
@@ -958,7 +965,7 @@ app.index_string = """<!DOCTYPE html>
       .split-hand-container { width: 100%; display: flex; justify-content: center; align-items: center; gap: 12px; }
       .split-hand-view { min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 5px 8px; border-radius: 8px; }
       .split-hand-view.active { background: #ffffff12; outline: 1px solid #d9bd7888; }
-      .split-hand-label { color: #d9bd78; font-size: 11px; font-weight: 700; white-space: nowrap; }
+      .split-hand-label { color: #d9bd78; font-size: 13px; font-weight: 700; white-space: nowrap; }
       .split-hand-cards { display: flex; justify-content: center; align-items: center; gap: 4px; }
       .split-hand-cards .playing-card { width: 48px !important; height: 68px !important; }
       .split-hand-cards .card-front > div:first-child { font-size: 15px !important; }
@@ -1031,7 +1038,7 @@ app.index_string = """<!DOCTYPE html>
         .hand-area { height: 80px !important; gap: 6px; margin: 0 !important; }
         .split-hand-container { gap: 4px; }
         .split-hand-view { padding: 2px; }
-        .split-hand-label { font-size: 9px; }
+        .split-hand-label { font-size: 11px; }
         .split-hand-cards .playing-card { width: 38px !important; height: 54px !important; }
         .split-hand-cards .card-front > div:first-child { font-size: 12px !important; }
         .split-hand-cards .card-front > div:last-child { font-size: 14px !important; }
@@ -1273,10 +1280,22 @@ def play_round(
             state["message"] = "Close the learning summary before dealing."
         elif state["wager_settled"] or state["bet_cents"] <= 0:
             state["message"] = "Choose at least one chip before dealing."
+        elif (
+            state.get("split_testing_mode")
+            and state["balance_cents"] < state["bet_cents"] * 2
+        ):
+            state["message"] = (
+                "Split testing needs enough balance for two equal wagers. "
+                "Lower your bet or add funds."
+            )
         else:
             shoe = state.get("shoe")
             state = commit_bet(state)
-            state = start_round(shoe, state)
+            state = start_round(
+                shoe,
+                state,
+                split_testing=state.get("split_testing_mode", False),
+            )
             dealer_deal_ready_timer_disabled = state["phase"] != "playing"
             player_animation_delays = {
                 0: 0,
