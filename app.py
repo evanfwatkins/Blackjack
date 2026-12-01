@@ -15,6 +15,7 @@ from blackjack import (
     answer_funding_question,
     can_hit_or_stand,
     can_split_hand,
+    close_funding_picker,
     hand_total,
     hand_totals_by_card,
     hit,
@@ -455,9 +456,33 @@ app.layout = html.Div(
             [
                 html.Div(
                     [
-                        html.H2(
-                            "Add to balance",
-                            style={"fontSize": "22px", "margin": "0 0 8px"},
+                        html.Div(
+                            [
+                                html.H2(
+                                    "Add to balance",
+                                    style={"fontSize": "22px", "margin": "0 0 8px"},
+                                ),
+                                html.Button(
+                                    "×",
+                                    id="close-funding-picker",
+                                    n_clicks=0,
+                                    title="Close",
+                                    **{"aria-label": "Close add to balance"},
+                                    style={
+                                        "border": "0",
+                                        "background": "transparent",
+                                        "color": COLORS["muted"],
+                                        "fontSize": "26px",
+                                        "lineHeight": "1",
+                                        "cursor": "pointer",
+                                    },
+                                ),
+                            ],
+                            style={
+                                "display": "flex",
+                                "alignItems": "flex-start",
+                                "justifyContent": "space-between",
+                            },
                         ),
                         html.Div(
                             "Choose a reward level to get a matching programming question.",
@@ -1209,6 +1234,7 @@ app.index_string = """<!DOCTYPE html>
     Input("clear-bet-button", "n_clicks"),
     Input({"type": "bet-chip", "value": ALL}, "n_clicks"),
     Input("add-funds-button", "n_clicks"),
+    Input("close-funding-picker", "n_clicks"),
     Input({"type": "funding-amount", "value": ALL}, "n_clicks"),
     Input("submit-question-button", "n_clicks"),
     Input("close-learning-summary", "n_clicks"),
@@ -1229,6 +1255,7 @@ def play_round(
     clear_clicks: int,
     bet_chip_clicks: list,
     add_funds_clicks: int,
+    close_funding_picker_clicks: int,
     funding_amount_clicks: list,
     submit_question_clicks: int,
     close_learning_summary_clicks: int,
@@ -1277,6 +1304,8 @@ def play_round(
     elif action == "add-funds-button":
         state = open_funding_picker(state)
         question_answer = None
+    elif action == "close-funding-picker":
+        state = close_funding_picker(state)
     elif isinstance(action, dict) and action.get("type") == "funding-amount":
         state = load_balance(state, int(action["value"]) * 100)
         question_answer = None

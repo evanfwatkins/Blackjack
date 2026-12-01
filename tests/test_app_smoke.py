@@ -97,6 +97,27 @@ class DashSmokeTests(unittest.TestCase):
             result["funding-amount-panel"]["style"]["display"], "block"
         )
 
+    def test_funding_picker_can_be_closed_and_reopened(self) -> None:
+        state = new_game_state()
+        state["funding_picker_open"] = True
+
+        result = self.trigger_callback(
+            state, "close-funding-picker.n_clicks"
+        )
+
+        self.assertEqual(result["question-modal"]["style"]["display"], "none")
+        self.assertEqual(
+            result["funding-amount-panel"]["style"]["display"], "none"
+        )
+
+        reopened = self.trigger_callback(
+            result["game-state"]["data"], "add-funds-button.n_clicks"
+        )
+        self.assertEqual(reopened["question-modal"]["style"]["display"], "flex")
+        self.assertEqual(
+            reopened["funding-amount-panel"]["style"]["display"], "block"
+        )
+
     def test_dealer_ready_callback_enables_player_actions(self) -> None:
         state = new_game_state()
         state.update(

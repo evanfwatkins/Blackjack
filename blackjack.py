@@ -752,6 +752,11 @@ def open_funding_picker(state: dict) -> dict:
     return state
 
 
+def close_funding_picker(state: dict) -> dict:
+    state["funding_picker_open"] = False
+    return state
+
+
 def answer_funding_question(state: dict, answer: Optional[str]) -> dict:
     question = state.get("current_question")
     if not state.get("question_open") or question is None:
