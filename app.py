@@ -682,6 +682,16 @@ app.layout = html.Div(
                             },
                         ),
                         html.Div(
+                            "Try to beat the dealer by getting as close to 21 as possible without going over.",
+                            style={
+                                "fontSize": "14px",
+                                "fontWeight": "500",
+                                "letterSpacing": "0.1px",
+                                "color": COLORS["muted"],
+                                "marginBottom": "8px",
+                            },
+                        ),
+                        html.Div(
                             [
                                 html.Span("Dealer stands on 17", style={"color": COLORS["muted"]}),
                                 html.Span("•", style={"color": "#56665c", "padding": "0 10px"}),
@@ -737,7 +747,7 @@ app.layout = html.Div(
                             [
                                 html.Div(
                                     id="round-message",
-                                    children="Answer a question to earn your first $100.",
+                                    children="Add to your balance to start playing.",
                                     className="round-message",
                                 ),
                                 html.Div(

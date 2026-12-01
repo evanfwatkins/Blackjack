@@ -246,11 +246,12 @@ class RoundTests(unittest.TestCase):
 
 
 class BettingTests(unittest.TestCase):
-    def test_new_game_starts_at_zero_and_opens_reward_picker(self) -> None:
+    def test_new_game_starts_at_zero_without_opening_reward_picker(self) -> None:
         state = new_game_state()
         self.assertEqual(state["balance_cents"], INITIAL_BALANCE_CENTS)
-        self.assertTrue(state["funding_picker_open"])
+        self.assertFalse(state["funding_picker_open"])
         self.assertFalse(state["question_open"])
+        self.assertEqual(state["message"], "Add to your balance to start playing.")
 
     def test_split_testing_bets_leave_balance_for_the_second_wager(self) -> None:
         state = funded_game_state()
@@ -267,6 +268,7 @@ class BettingTests(unittest.TestCase):
 
     def test_incorrect_answers_keep_question_and_reveal_hint_after_two(self) -> None:
         state = new_game_state()
+        open_funding_picker(state)
         load_balance(state, 10_000)
         question = state["current_question"]
         incorrect_answer = next(
@@ -299,6 +301,7 @@ class BettingTests(unittest.TestCase):
         for funding_amount in FUNDING_AMOUNTS:
             with self.subTest(amount=funding_amount["amount_cents"]):
                 state = new_game_state()
+                open_funding_picker(state)
                 load_balance(state, funding_amount["amount_cents"])
 
                 self.assertEqual(
@@ -362,6 +365,7 @@ class BettingTests(unittest.TestCase):
 
     def test_summary_must_be_closed_before_betting(self) -> None:
         state = new_game_state()
+        open_funding_picker(state)
         load_balance(state, 1_000)
         question = state["current_question"]
 
@@ -392,6 +396,7 @@ class BettingTests(unittest.TestCase):
 
     def test_add_funds_is_unavailable_with_a_positive_balance(self) -> None:
         state = new_game_state()
+        open_funding_picker(state)
         load_balance(state, 10_000)
         answer_funding_question(state, state["current_question"]["answer"])
 

@@ -634,9 +634,9 @@ def _finish_after_dealer_play(state: dict) -> dict:
             state["message"] = "You win!"
         elif outcomes[0] == "loss":
             state["message"] = (
-                "Bust! Dealer wins this round."
+                "You've gone Bust! The dealer wins this round."
                 if statuses[0] == "bust" or hand_total(hands[0]) > 21
-                else "Dealer wins this round."
+                else "The dealer wins this round."
             )
         else:
             state["message"] = "It's a push."
@@ -698,7 +698,7 @@ def new_game_state() -> dict:
     state = {
         "phase": "ready",
         "result": None,
-        "message": "Choose an amount and answer a programming question to earn it.",
+        "message": "Add to your balance to start playing.",
         "player": [],
         "split_hands": [],
         "active_hand_index": 0,
@@ -721,7 +721,7 @@ def new_game_state() -> dict:
         "result_revealed": False,
         "history_recorded": False,
         "round_history": [],
-        "funding_picker_open": True,
+        "funding_picker_open": False,
         "funding_amount_cents": None,
         "question_open": False,
         "current_question": None,
@@ -1128,10 +1128,10 @@ def start_round(
             state["message"] = "Both have blackjack. It's a push."
         elif player_natural:
             state["result"] = "win"
-            state["message"] = "Blackjack! You win."
+            state["message"] = "You've got Blackjack! You win."
         else:
             state["result"] = "loss"
-            state["message"] = "Dealer has blackjack."
+            state["message"] = "The dealer has blackjack."
     return state
 
 

@@ -60,6 +60,43 @@ class DashSmokeTests(unittest.TestCase):
                 response = self.client.get(path)
                 self.assertEqual(response.status_code, 200)
 
+    def test_blackjack_summary_appears_below_title_in_larger_type(self) -> None:
+        summary = (
+            "Try to beat the dealer by getting as close to 21 as possible "
+            "without going over."
+        )
+        layout = self.client.get("/_dash-layout").get_json()
+
+        def find_summary(node):
+            if isinstance(node, dict):
+                if node.get("props", {}).get("children") == summary:
+                    return node["props"]
+                for value in node.values():
+                    match = find_summary(value)
+                    if match is not None:
+                        return match
+            elif isinstance(node, list):
+                for value in node:
+                    match = find_summary(value)
+                    if match is not None:
+                        return match
+            return None
+
+        summary_props = find_summary(layout)
+
+        self.assertIsNotNone(summary_props)
+        self.assertEqual(summary_props["style"]["fontSize"], "14px")
+
+    def test_add_funds_button_opens_picker_on_request(self) -> None:
+        result = self.trigger_callback(
+            new_game_state(), "add-funds-button.n_clicks"
+        )
+
+        self.assertEqual(result["question-modal"]["style"]["display"], "flex")
+        self.assertEqual(
+            result["funding-amount-panel"]["style"]["display"], "block"
+        )
+
     def test_dealer_ready_callback_enables_player_actions(self) -> None:
         state = new_game_state()
         state.update(
