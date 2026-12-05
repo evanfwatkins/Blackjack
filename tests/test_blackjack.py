@@ -17,10 +17,13 @@ from blackjack import (
     hand_total,
     hand_totals_by_card,
     hit,
+    is_valid_wager_cents,
     load_balance,
+    max_valid_wager_cents,
     new_game_state,
     open_funding_picker,
     player_hands,
+    place_all_in,
     place_bet,
     reveal_round_result,
     settle_bet,
@@ -218,6 +221,45 @@ class RoundTests(unittest.TestCase):
 
         self.assertEqual(state["round_history"], [])
 
+    def test_solo_player_can_go_all_in(self) -> None:
+        state = funded_game_state()
+
+        place_all_in(state)
+
+        self.assertEqual(state["bet_cents"], state["balance_cents"])
+        self.assertEqual(state["table_chips"], {str(state["balance_cents"]): 1})
+        self.assertEqual(state["phase"], "ready")
+
+    def test_wagers_must_be_even_dollar_amounts(self) -> None:
+        state = funded_game_state()
+        place_bet(state, 500)
+
+        self.assertFalse(is_valid_wager_cents(state["bet_cents"]))
+        self.assertEqual(max_valid_wager_cents(2_500), 2_000)
+        commit_bet(state)
+        self.assertEqual(state["balance_cents"], FUNDED_BALANCE_CENTS)
+        self.assertFalse(state["wager_debited"])
+        self.assertIn("$10 increments", state["message"])
+
+    def test_all_in_uses_max_valid_wager_and_preserves_remainder(self) -> None:
+        state = funded_game_state()
+        state["balance_cents"] = 2_500
+
+        place_all_in(state)
+
+        self.assertEqual(state["bet_cents"], 2_000)
+        self.assertEqual(state["table_chips"], {"2000": 1})
+        self.assertIn("$5 remains unbet", state["message"])
+
+    def test_all_in_requires_at_least_ten_dollars(self) -> None:
+        state = funded_game_state()
+        state["balance_cents"] = 500
+
+        place_all_in(state)
+
+        self.assertEqual(state["bet_cents"], 0)
+        self.assertIn("valid $10 wager", state["message"])
+
     def test_wager_settlement_waits_until_dealer_result_is_revealed(self) -> None:
         state = funded_game_state()
         place_bet(state, 1000)
@@ -407,10 +449,20 @@ class BettingTests(unittest.TestCase):
         self.assertFalse(state["funding_picker_open"])
         self.assertFalse(state["question_open"])
 
+    def test_balance_below_minimum_wager_can_be_topped_up(self) -> None:
+        state = new_game_state()
+        state["balance_cents"] = 500
+
+        open_funding_picker(state)
+        load_balance(state, 1_000)
+        answer_funding_question(state, state["current_question"]["answer"])
+
+        self.assertEqual(state["balance_cents"], 1_500)
+
     def test_zero_balance_after_settlement_opens_funding_question(self) -> None:
         state = funded_game_state()
-        state["balance_cents"] = 500
-        place_bet(state, 500)
+        state["balance_cents"] = 1_000
+        place_bet(state, 1_000)
         commit_bet(state)
         state.update({"phase": "finished", "result": "loss"})
 
@@ -420,6 +472,18 @@ class BettingTests(unittest.TestCase):
         self.assertTrue(state["funding_picker_open"])
         self.assertFalse(state["question_open"])
         self.assertIsNone(state["current_question"])
+
+    def test_sub_minimum_balance_after_loss_opens_funding_picker(self) -> None:
+        state = funded_game_state()
+        state["balance_cents"] = 1_500
+        place_bet(state, 1_000)
+        commit_bet(state)
+        state.update({"phase": "finished", "result": "loss"})
+
+        reveal_round_result(state)
+
+        self.assertEqual(state["balance_cents"], 500)
+        self.assertTrue(state["funding_picker_open"])
 
     def test_chips_accumulate_without_deducting_until_deal(self) -> None:
         state = funded_game_state()
@@ -473,46 +537,46 @@ class BettingTests(unittest.TestCase):
 
     def test_push_refunds_and_loss_keeps_the_stake(self) -> None:
         push_state = funded_game_state()
-        place_bet(push_state, 2500)
+        place_bet(push_state, 1_000)
         commit_bet(push_state)
         push_state.update({"phase": "finished", "result": "push"})
         settle_bet(push_state)
         self.assertEqual(push_state["balance_cents"], FUNDED_BALANCE_CENTS)
-        self.assertEqual(push_state["balance_flash"][-1]["amount_cents"], 2500)
+        self.assertEqual(push_state["balance_flash"][-1]["amount_cents"], 1_000)
 
         loss_state = funded_game_state()
-        place_bet(loss_state, 2500)
+        place_bet(loss_state, 1_000)
         commit_bet(loss_state)
         loss_state.update({"phase": "finished", "result": "loss"})
         settle_bet(loss_state)
-        self.assertEqual(loss_state["balance_cents"], FUNDED_BALANCE_CENTS - 2500)
-        self.assertEqual(loss_state["balance_flash"][-1]["amount_cents"], -2500)
+        self.assertEqual(loss_state["balance_cents"], FUNDED_BALANCE_CENTS - 1_000)
+        self.assertEqual(loss_state["balance_flash"][-1]["amount_cents"], -1_000)
         self.assertEqual(loss_state["bet_cents"], 0)
         self.assertEqual(loss_state["table_chips"], {})
 
     def test_natural_blackjack_pays_three_to_two(self) -> None:
         state = funded_game_state()
-        place_bet(state, 500)
+        place_bet(state, 1_000)
         commit_bet(state)
         state.update(
             {"phase": "finished", "result": "win", "player_blackjack": True}
         )
         settle_bet(state)
-        self.assertEqual(state["balance_cents"], FUNDED_BALANCE_CENTS + 750)
+        self.assertEqual(state["balance_cents"], FUNDED_BALANCE_CENTS + 1_500)
         self.assertEqual(
             [flash["amount_cents"] for flash in state["balance_flash"]],
-            [-500, 750],
+            [-1_000, 1_500],
         )
 
     def test_chips_and_bet_remain_through_hand_until_settlement(self) -> None:
         state = funded_game_state()
-        place_bet(state, 500)
+        place_bet(state, 1_000)
         commit_bet(state)
         shoe = [card("2")] * 11 + [card("7"), card("9"), card("K"), card("8")]
         state = start_round(shoe, state)
-        self.assertEqual(state["table_chips"], {"500": 1})
-        self.assertEqual(state["bet_cents"], 500)
-        self.assertEqual(state["balance_cents"], FUNDED_BALANCE_CENTS - 500)
+        self.assertEqual(state["table_chips"], {"1000": 1})
+        self.assertEqual(state["bet_cents"], 1_000)
+        self.assertEqual(state["balance_cents"], FUNDED_BALANCE_CENTS - 1_000)
         state["dealer_deal_ready"] = True
         stand(state)
         reveal_round_result(state)
@@ -523,7 +587,7 @@ class BettingTests(unittest.TestCase):
 
     def test_new_wager_replaces_settled_table_chips(self) -> None:
         state = funded_game_state()
-        place_bet(state, 500)
+        place_bet(state, 1_000)
         commit_bet(state)
         state.update({"phase": "finished", "result": "loss"})
         settle_bet(state)
@@ -558,7 +622,7 @@ class BettingTests(unittest.TestCase):
 
     def test_bust_settles_wager_as_a_loss(self) -> None:
         state = funded_game_state()
-        place_bet(state, 500)
+        place_bet(state, 1_000)
         commit_bet(state)
         state.update(
             {
@@ -571,7 +635,7 @@ class BettingTests(unittest.TestCase):
         hit(state)
         self.assertEqual(state["phase"], "finished")
         reveal_round_result(state)
-        self.assertEqual(state["balance_cents"], FUNDED_BALANCE_CENTS - 500)
+        self.assertEqual(state["balance_cents"], FUNDED_BALANCE_CENTS - 1_000)
         self.assertTrue(state["wager_settled"])
 
 

@@ -34,6 +34,8 @@ class Lobby:
     players: Dict[str, LobbyPlayer] = field(default_factory=dict)
     revision: int = 1
     game: Optional[HostedRound] = None
+    chat: List[dict] = field(default_factory=list)
+    chat_revision: int = 0
 
 
 class LobbyManager:
@@ -245,7 +247,60 @@ class LobbyManager:
             view["code"] = lobby.code
             view["lobby_revision"] = lobby.revision
             view["is_host"] = player.player_id == lobby.host_player_id
+            view["chat"] = list(lobby.chat)
+            view["chat_revision"] = lobby.chat_revision
             return view
+
+    def post_chat(self, code: str, player_token: str, message: str) -> None:
+        normalized_code = self._normalize_code(code)
+        if not isinstance(message, str):
+            raise LobbyError("Chat messages must be text.")
+        clean_message = message.strip()
+        if not clean_message:
+            raise LobbyError("Enter a chat message.")
+        if len(clean_message) > 500:
+            raise LobbyError("Chat messages must be 500 characters or fewer.")
+        if not clean_message.isprintable():
+            raise LobbyError("Chat messages can contain plain text only.")
+        with self._lock:
+            lobby = self._get_lobby(normalized_code)
+            player = self._find_player(lobby, player_token)
+            self._append_chat_message(lobby, player, clean_message)
+
+    def donate_to_broke_player(
+        self,
+        code: str,
+        sender_token: str,
+        recipient_id: str,
+        expected_revision: Optional[int] = None,
+    ) -> int:
+        normalized_code = self._normalize_code(code)
+        with self._lock:
+            lobby = self._get_lobby(normalized_code)
+            sender = self._find_player(lobby, sender_token)
+            self._check_revision(lobby, expected_revision)
+            if lobby.game is None:
+                raise LobbyError("The host has not started the game yet.")
+            try:
+                donation_cents = lobby.game.donate_to_player(
+                    sender.player_id, recipient_id
+                )
+            except HostedGameError as error:
+                raise LobbyError(str(error)) from error
+
+            recipient = lobby.game.players[recipient_id]
+            dollars, cents = divmod(donation_cents, 100)
+            amount = (
+                "${:,.0f}".format(dollars)
+                if not cents
+                else "${:,.0f}.{:02d}".format(dollars, cents)
+            )
+            self._append_chat_message(
+                lobby,
+                sender,
+                "sent {} to poor boy {}.".format(amount, recipient["name"]),
+            )
+            return donation_cents
 
     def _remove_expired(self) -> None:
         now = self._clock()
@@ -271,6 +326,24 @@ class LobbyManager:
             if secrets.compare_digest(player.token, token):
                 return player
         raise LobbyError("Your player session is no longer in this lobby.")
+
+    @staticmethod
+    def _append_chat_message(
+        lobby: Lobby, player: LobbyPlayer, message: str
+    ) -> None:
+        message_id = lobby.chat_revision + 1
+        lobby.chat.append(
+            {
+                "id": message_id,
+                "player_id": player.player_id,
+                "name": player.name,
+                "message": message,
+            }
+        )
+        if len(lobby.chat) > 100:
+            lobby.chat = lobby.chat[-100:]
+        lobby.chat_revision = message_id
+        lobby.revision += 1
 
     @staticmethod
     def _check_revision(lobby: Lobby, expected_revision: Optional[int]) -> None:

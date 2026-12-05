@@ -7,6 +7,7 @@ RANKS = ("A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K")
 SUITS = ("♠", "♥", "♦", "♣")
 Card = Dict[str, str]
 INITIAL_BALANCE_CENTS = 0
+WAGER_STEP_CENTS = 1_000
 FUNDING_AMOUNTS = (
     {"amount_cents": 1_000, "label": "$10", "level": "Beginner"},
     {"amount_cents": 2_500, "label": "$25", "level": "Junior Developer"},
@@ -14,6 +15,16 @@ FUNDING_AMOUNTS = (
     {"amount_cents": 10_000, "label": "$100", "level": "Senior developer"},
     {"amount_cents": 100_000, "label": "$1,000", "level": "Code Master Wizard"},
 )
+
+
+def is_valid_wager_cents(amount_cents: int) -> bool:
+    return amount_cents > 0 and amount_cents % WAGER_STEP_CENTS == 0
+
+
+def max_valid_wager_cents(balance_cents: int) -> int:
+    return max(0, balance_cents) // WAGER_STEP_CENTS * WAGER_STEP_CENTS
+
+
 FUNDING_QUESTIONS = (
     {
         "topic": "Java",
@@ -747,8 +758,10 @@ def open_funding_picker(state: dict) -> dict:
     if state["phase"] == "playing":
         state["message"] = "You can't add to your balance during a hand."
         return state
-    if state["balance_cents"] != 0:
-        state["message"] = "You can only add to your balance when it reaches $0."
+    if state["balance_cents"] >= WAGER_STEP_CENTS:
+        state["message"] = (
+            "You can add to your balance when it is below the $10 minimum bet."
+        )
         return state
     state["funding_picker_open"] = True
     state["funding_amount_cents"] = None
@@ -824,8 +837,13 @@ def load_balance(state: dict, amount_cents: int) -> dict:
     if state.get("summary_open"):
         state["message"] = "Close the learning summary before continuing."
         return state
-    if state["balance_cents"] != 0 or not state.get("funding_picker_open"):
-        state["message"] = "You can only add to your balance when it reaches $0."
+    if (
+        state["balance_cents"] >= WAGER_STEP_CENTS
+        or not state.get("funding_picker_open")
+    ):
+        state["message"] = (
+            "You can add to your balance when it is below the $10 minimum bet."
+        )
         return state
     state["funding_amount_cents"] = amount_cents
     state["current_question"] = random.choice(
@@ -884,9 +902,52 @@ def place_bet(state: dict, amount_cents: int) -> dict:
     denomination = str(amount_cents)
     state["table_chips"][denomination] = state["table_chips"].get(denomination, 0) + 1
     dollars, cents = divmod(state["bet_cents"], 100)
-    state["message"] = "Bet ${:,.0f}.{:02d}. Add chips or deal.".format(
-        dollars, cents
+    bet_amount = (
+        "${:,.0f}".format(dollars)
+        if not cents
+        else "${:,.0f}.{:02d}".format(dollars, cents)
     )
+    state["message"] = (
+        "Bet {}. Add chips to reach a $10 increment or clear bet.".format(
+            bet_amount
+        )
+        if not is_valid_wager_cents(state["bet_cents"])
+        else "Bet {}. Add chips or deal.".format(bet_amount)
+    )
+    return state
+
+
+def place_all_in(state: dict) -> dict:
+    """Set the largest valid wager the solo player can afford."""
+    if state.get("summary_open"):
+        state["message"] = "Close the learning summary before placing a bet."
+        return state
+    if state["phase"] not in ("betting", "ready"):
+        state["message"] = "Wait for the hand to clear before placing another bet."
+        return state
+    available_cents = state["balance_cents"]
+    if state.get("split_testing_mode"):
+        available_cents //= 2
+    wager_cents = max_valid_wager_cents(available_cents)
+    if wager_cents <= 0:
+        state["message"] = "Balance cannot cover a valid $10 wager."
+        return state
+    if state["wager_settled"]:
+        state["wager_settled"] = False
+        state["wager_debited"] = False
+        state["phase"] = "ready"
+    state["bet_cents"] = wager_cents
+    state["table_chips"] = {str(wager_cents): 1}
+    amount = "${:,.0f}".format(wager_cents // 100)
+    if wager_cents == state["balance_cents"]:
+        state["message"] = "All in: {}.".format(amount)
+    else:
+        remainder = "${:,.0f}".format(
+            (state["balance_cents"] - wager_cents) // 100
+        )
+        state["message"] = "Max bet: {}. {} remains unbet.".format(
+            amount, remainder
+        )
     return state
 
 
@@ -952,7 +1013,7 @@ def reveal_round_result(state: dict) -> dict:
         state["history_recorded"] = True
     state = settle_bet(state)
     if (
-        state["balance_cents"] <= 0
+        state["balance_cents"] < WAGER_STEP_CENTS
         and not state.get("question_open")
         and not state.get("funding_picker_open")
     ):
@@ -1041,6 +1102,12 @@ def commit_bet(state: dict) -> dict:
         or state["bet_cents"] <= 0
     ):
         state["message"] = "Choose at least one chip before dealing."
+        return state
+    if not is_valid_wager_cents(state["bet_cents"]):
+        state["message"] = "Bets must be in $10 increments."
+        return state
+    if state["bet_cents"] > state["balance_cents"]:
+        state["message"] = "That bet exceeds your balance."
         return state
     state["balance_cents"] -= state["bet_cents"]
     state["wager_debited"] = True

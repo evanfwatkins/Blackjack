@@ -1,18 +1,631 @@
 import unittest
+from unittest.mock import patch
 
+from dash import no_update
 from app import (
+    CARD_DEAL_INTERVAL_MS,
+    CARD_FLIP_DURATION_MS,
+    LAST_UPDATED_DATE,
+    _hosted_card_animation_delays,
     _is_remove_player_click,
+    _hosted_controls,
+    _hosted_lobby_controls,
+    _hosted_player_seats,
     _table,
     app,
     lobby_manager,
+    refresh_hosted_game_view,
 )
+
+
+def callback_outputs(callback: dict) -> list:
+    outputs = callback["output"]
+    if isinstance(outputs, (list, tuple)):
+        return list(outputs)
+    return [outputs]
 from blackjack import new_game_state
 from lobbies import LobbyError
+
+
+class HostedCardAnimationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.view = {
+            "round_number": 1,
+            "dealer": [{"rank": "10", "suit": "♠"}],
+            "dealer_hidden": True,
+            "players": [
+                {
+                    "player_id": "host",
+                    "hands": [[
+                        {"rank": "A", "suit": "♥"},
+                        {"rank": "8", "suit": "♦"},
+                    ]],
+                },
+                {
+                    "player_id": "guest",
+                    "hands": [[
+                        {"rank": "K", "suit": "♣"},
+                        {"rank": "7", "suit": "♠"},
+                    ]],
+                },
+            ],
+        }
+
+    def test_initial_deal_staggers_cards_in_blackjack_order(self) -> None:
+        dealer_delays, reveal_delays, player_delays, snapshot = (
+            _hosted_card_animation_delays(self.view, None)
+        )
+
+        self.assertEqual(
+            player_delays,
+            {
+                "host": {
+                    0: {
+                        0: 0,
+                        1: 2 * CARD_DEAL_INTERVAL_MS,
+                    }
+                },
+                "guest": {
+                    0: {
+                        0: CARD_DEAL_INTERVAL_MS,
+                        1: 3 * CARD_DEAL_INTERVAL_MS,
+                    }
+                },
+            },
+        )
+        self.assertEqual(
+            dealer_delays,
+            {
+                0: 4 * CARD_DEAL_INTERVAL_MS,
+                1: 5 * CARD_DEAL_INTERVAL_MS,
+            },
+        )
+        self.assertEqual(reveal_delays, {})
+        self.assertIsNone(snapshot["dealer_cards"][1])
+
+    def test_new_cards_and_dealer_hole_card_reveal_are_animated(self) -> None:
+        _, _, _, snapshot = _hosted_card_animation_delays(self.view, None)
+        self.view["players"][0]["hands"][0].append(
+            {"rank": "2", "suit": "♣"}
+        )
+        _, _, player_delays, hit_snapshot = _hosted_card_animation_delays(
+            self.view, snapshot
+        )
+        self.assertEqual(player_delays["host"][0], {2: 0})
+
+        self.view["dealer_hidden"] = False
+        self.view["dealer"].extend([
+            {"rank": "9", "suit": "♥"},
+            {"rank": "3", "suit": "♣"},
+        ])
+        dealer_delays, reveal_delays, _, _ = _hosted_card_animation_delays(
+            self.view, hit_snapshot
+        )
+        self.assertEqual(reveal_delays, {1: 0})
+        self.assertEqual(dealer_delays, {2: CARD_FLIP_DURATION_MS})
 
 
 class DashSmokeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.client = app.server.test_client()
+
+    def test_mode_picker_shows_latest_commit_date_below_kicker(self) -> None:
+        mode_screen = next(
+            child
+            for child in app.layout.children
+            if getattr(child, "id", None) == "start-screen"
+        )
+        version_label = mode_screen.children[0].children[1]
+        self.assertEqual(
+            version_label.children,
+            "Latest version update: {}".format(LAST_UPDATED_DATE),
+        )
+        self.assertEqual(version_label.style["fontSize"], "10px")
+
+    def test_hosted_refresh_skips_unchanged_game_components_but_updates_chat(self) -> None:
+        view = {
+            "code": "ABC234",
+            "lobby_revision": 5,
+            "revision": 2,
+            "round_number": 1,
+            "phase": "betting",
+            "message": "Choose a bet.",
+            "dealer": [],
+            "dealer_hidden": False,
+            "dealer_total": 0,
+            "players": [
+                {
+                    "player_id": "host",
+                    "name": "Host",
+                    "status": "betting",
+                    "balance_cents": 100_000,
+                    "bet_cents": 0,
+                    "bet_chips": {},
+                    "hands": [],
+                    "hand_bets_cents": [],
+                    "hand_statuses": [],
+                    "hand_outcomes": [],
+                    "active_hand_index": 0,
+                    "has_split": False,
+                }
+            ],
+            "current_player_id": None,
+            "viewer_player_id": "host",
+            "viewer_is_host": True,
+            "viewer_history": [],
+            "chat": [],
+            "chat_revision": 0,
+        }
+        session = {"code": "ABC234", "player_token": "token"}
+        with patch.object(lobby_manager, "get_game_view", return_value=view):
+            first = refresh_hosted_game_view(
+                0, session, False, 0, None, None, None, None
+            )
+            snapshot = first[-3]
+            unchanged = refresh_hosted_game_view(
+                1,
+                session,
+                False,
+                0,
+                view["lobby_revision"],
+                snapshot,
+                None,
+                None,
+            )
+            self.assertIs(unchanged[4], no_update)
+            self.assertIs(unchanged[5], no_update)
+            self.assertIs(unchanged[9], no_update)
+
+            chat_view = {
+                **view,
+                "lobby_revision": 6,
+                "chat_revision": 1,
+                "chat": [
+                    {
+                        "id": 1,
+                        "player_id": "guest",
+                        "name": "Guest",
+                        "message": "Hi",
+                    }
+                ],
+            }
+            with patch.object(
+                lobby_manager, "get_game_view", return_value=chat_view
+            ):
+                chat_update = refresh_hosted_game_view(
+                    2, session, False, 0, 5, snapshot, None, None
+                )
+
+        self.assertIs(chat_update[4], no_update)
+        self.assertIs(chat_update[5], no_update)
+        self.assertEqual(chat_update[9][0].children[1].children, "Hi")
+        self.assertEqual(chat_update[10], "1")
+
+    def test_hosted_turn_controls_wait_until_initial_deal_animation_finishes(self) -> None:
+        view = {
+            "code": "ABC234",
+            "lobby_revision": 5,
+            "revision": 2,
+            "round_number": 1,
+            "phase": "playing",
+            "message": "Players take turns.",
+            "dealer": [{"rank": "6", "suit": "♠"}],
+            "dealer_hidden": True,
+            "dealer_total": 6,
+            "players": [
+                {
+                    "player_id": "host",
+                    "name": "Host",
+                    "status": "playing",
+                    "balance_cents": 99_000,
+                    "bet_cents": 1_000,
+                    "bet_chips": {"1000": 1},
+                    "hands": [[
+                        {"rank": "A", "suit": "♥"},
+                        {"rank": "9", "suit": "♦"},
+                    ]],
+                    "hand_bets_cents": [1_000],
+                    "hand_statuses": ["playing"],
+                    "hand_outcomes": [],
+                    "active_hand_index": 0,
+                    "has_split": False,
+                }
+            ],
+            "current_player_id": "host",
+            "viewer_player_id": "host",
+            "viewer_is_host": True,
+            "viewer_history": [],
+            "chat": [],
+            "chat_revision": 0,
+        }
+        session = {"code": "ABC234", "player_token": "token"}
+
+        with patch.object(lobby_manager, "get_game_view", return_value=view):
+            with patch(
+                "app.time.time",
+                side_effect=[1000, 1000, 1000, 1005, 1005],
+            ):
+                dealing = refresh_hosted_game_view(
+                    0, session, False, 0, None, None, None, None
+                )
+                ready = refresh_hosted_game_view(
+                    1,
+                    session,
+                    False,
+                    0,
+                    view["lobby_revision"],
+                    dealing[-3],
+                    dealing[-2],
+                    dealing[-1],
+                )
+
+        self.assertEqual(dealing[2], "Dealing cards...")
+        self.assertEqual(dealing[3], "Total —")
+        self.assertEqual(dealing[6], [])
+        self.assertEqual(
+            dealing[5][0].children[2].children[0].children[0].children,
+            "Hand: —",
+        )
+        self.assertEqual(ready[2], "Host has the turn. Act within 30 seconds.")
+        self.assertEqual(ready[3], "Total 6")
+        self.assertEqual(
+            ready[5][0].children[2].children[0].children[0].children,
+            "Hand: 20",
+        )
+        self.assertEqual(
+            [button.id["action"] for button in ready[6]],
+            ["hit", "stand"],
+        )
+
+    def test_hosted_round_results_wait_for_final_card_reveal(self) -> None:
+        player = {
+            "player_id": "host",
+            "name": "Host",
+            "status": "finished",
+            "balance_cents": 101_000,
+            "bet_cents": 1_000,
+            "bet_chips": {"1000": 1},
+            "hands": [[
+                {"rank": "A", "suit": "♥"},
+                {"rank": "9", "suit": "♦"},
+            ]],
+            "hand_bets_cents": [1_000],
+            "hand_statuses": ["stood"],
+            "hand_outcomes": ["win"],
+            "active_hand_index": 0,
+            "has_split": False,
+        }
+        previous_view = {
+            "round_number": 1,
+            "revision": 2,
+            "dealer": [{"rank": "6", "suit": "♠"}],
+            "dealer_hidden": True,
+            "players": [{**player, "status": "playing", "hand_outcomes": []}],
+        }
+        _, _, _, previous_snapshot = _hosted_card_animation_delays(
+            previous_view, None
+        )
+        view = {
+            "code": "ABC234",
+            "lobby_revision": 6,
+            "revision": 3,
+            "round_number": 1,
+            "phase": "finished",
+            "message": "Round complete.",
+            "dealer": [
+                {"rank": "6", "suit": "♠"},
+                {"rank": "9", "suit": "♥"},
+            ],
+            "dealer_hidden": False,
+            "dealer_total": 15,
+            "players": [player],
+            "current_player_id": None,
+            "viewer_player_id": "host",
+            "viewer_is_host": True,
+            "viewer_history": [
+                {"player": "20", "dealer": "15", "result": "win"}
+            ],
+            "chat": [],
+            "chat_revision": 0,
+        }
+        session = {"code": "ABC234", "player_token": "token"}
+
+        with patch.object(lobby_manager, "get_game_view", return_value=view):
+            with patch("app.time.time", side_effect=[1000, 1000, 1002]):
+                pending = refresh_hosted_game_view(
+                    0, session, False, 0, 5, previous_snapshot, None, None
+                )
+                revealed = refresh_hosted_game_view(
+                    1,
+                    session,
+                    False,
+                    0,
+                    6,
+                    pending[-3],
+                    pending[-2],
+                    pending[-1],
+                )
+
+        self.assertEqual(pending[3], "Total —")
+        self.assertEqual(
+            pending[5][0].children[2].children[0].children[0].children,
+            "Hand: —",
+        )
+        self.assertEqual(len(pending[5][0].children), 3)
+        self.assertEqual(pending[6], [])
+        self.assertIs(pending[7], no_update)
+        self.assertEqual(revealed[3], "Total 15")
+        self.assertEqual(
+            revealed[5][0].children[3].children[0].children,
+            "Win! +$10",
+        )
+        self.assertEqual(
+            revealed[7].children[1].children[0].children[0].children,
+            "20",
+        )
+
+    def test_hosted_betting_controls_are_inside_the_player_seat(self) -> None:
+        view = {
+            "phase": "betting",
+            "viewer_player_id": "host",
+            "viewer_is_host": True,
+            "current_player_id": None,
+            "players": [
+                {
+                    "player_id": "host",
+                    "name": "Host",
+                    "status": "betting",
+                    "balance_cents": 100_000,
+                    "bet_cents": 1_500,
+                    "bet_chips": {"500": 1, "1000": 1},
+                    "hands": [],
+                    "hand_statuses": [],
+                    "hand_outcomes": [],
+                    "active_hand_index": 0,
+                    "has_split": False,
+                },
+                {
+                    "player_id": "guest",
+                    "name": "Guest",
+                    "status": "betting",
+                    "balance_cents": 100_000,
+                    "bet_cents": 0,
+                    "hands": [],
+                    "hand_statuses": [],
+                    "hand_outcomes": [],
+                    "active_hand_index": 0,
+                    "has_split": False,
+                },
+            ],
+        }
+
+        seats = _hosted_player_seats(view)
+        seat_control_groups = seats[0].children[3].children
+        bet_buttons = seat_control_groups[0].children
+        action_buttons = seat_control_groups[1].children
+        lobby_controls = _hosted_lobby_controls(view)
+        round_controls = _hosted_controls(view)
+
+        seat_actions = [
+            control.id["action"]
+            for control in bet_buttons + action_buttons
+            if hasattr(control, "id")
+        ]
+        lobby_actions = [control.id["action"] for control in lobby_controls]
+        self.assertEqual(
+            [button.children[0].children for button in bet_buttons[:2]],
+            ["Bet", "Bet"],
+        )
+        self.assertEqual(bet_buttons[0].children[1].children, "$5")
+        self.assertEqual(bet_buttons[-2].children[1].children, "$1,000")
+        self.assertEqual(bet_buttons[-1].children[0].children, "All In")
+        self.assertEqual(bet_buttons[-2].children[1].className, "hosted-chip small")
+        wager_view = seats[0].children[1].children[1]
+        chip_stack = wager_view.children[1]
+        self.assertEqual(len(chip_stack.children), 2)
+        self.assertEqual(
+            [button.children for button in action_buttons[:3]],
+            ["Bet", "Clear Bet", "Sit Out"],
+        )
+        self.assertIn("all-in", seat_actions)
+        self.assertIn("ready", seat_actions)
+        self.assertIn("sit-out", seat_actions)
+        self.assertIn("clear-bet", seat_actions)
+        self.assertNotIn("deal", seat_actions)
+        self.assertIn("leave", lobby_actions)
+        self.assertIn("end", lobby_actions)
+        self.assertEqual(round_controls, [])
+
+        submitted_view = {
+            **view,
+            "players": [
+                {**player, "status": "ready", "bet_cents": 1_000}
+                for player in view["players"]
+            ],
+        }
+        submitted_seat = _hosted_player_seats(submitted_view)[0]
+        submitted_controls = submitted_seat.children[3].children[0].children
+        self.assertEqual(submitted_controls[-1].id["action"], "deal")
+
+    def test_hosted_all_in_displays_max_bet_for_odd_balance(self) -> None:
+        view = {
+            "phase": "betting",
+            "viewer_player_id": "host",
+            "viewer_is_host": True,
+            "current_player_id": None,
+            "players": [
+                {
+                    "player_id": "host",
+                    "name": "Host",
+                    "status": "betting",
+                    "balance_cents": 2_500,
+                    "bet_cents": 0,
+                    "bet_chips": {},
+                    "hands": [],
+                    "hand_statuses": [],
+                    "hand_outcomes": [],
+                    "active_hand_index": 0,
+                    "has_split": False,
+                },
+            ],
+        }
+
+        buttons = _hosted_player_seats(view)[0].children[3].children[0].children
+
+        self.assertEqual(buttons[-1].children[0].children, "Max Bet")
+        self.assertEqual(buttons[-1].children[1].children, "$20")
+
+    def test_other_players_see_bailout_prompt_for_broke_seat(self) -> None:
+        view = {
+            "phase": "betting",
+            "viewer_player_id": "guest",
+            "viewer_is_host": False,
+            "current_player_id": None,
+            "players": [
+                {
+                    "player_id": "host",
+                    "name": "Host",
+                    "status": "betting",
+                    "balance_cents": 0,
+                    "bet_cents": 0,
+                    "bet_chips": {},
+                    "hands": [],
+                    "hand_statuses": [],
+                    "hand_outcomes": [],
+                    "active_hand_index": 0,
+                    "has_split": False,
+                },
+                {
+                    "player_id": "guest",
+                    "name": "Guest",
+                    "status": "betting",
+                    "balance_cents": 10_000,
+                    "bet_cents": 0,
+                    "bet_chips": {},
+                    "hands": [],
+                    "hand_statuses": [],
+                    "hand_outcomes": [],
+                    "active_hand_index": 0,
+                    "has_split": False,
+                },
+            ],
+        }
+
+        host_seat = _hosted_player_seats(view)[0]
+        prompt = next(
+            child
+            for child in host_seat.children
+            if getattr(child, "className", "") == "secondary-button donation-prompt"
+        )
+
+        self.assertEqual(
+            prompt.children,
+            "Host is a broke boy. Send them $5?",
+        )
+        self.assertEqual(prompt.id["action"], "donate:host")
+
+    def test_hosted_seats_show_animated_results_for_each_player(self) -> None:
+        view = {
+            "phase": "finished",
+            "round_number": 2,
+            "viewer_player_id": "host",
+            "viewer_is_host": True,
+            "current_player_id": None,
+            "players": [
+                {
+                    "player_id": "host",
+                    "name": "Host",
+                    "status": "finished",
+                    "balance_cents": 101_000,
+                    "bet_cents": 1_000,
+                    "bet_chips": {"1000": 1},
+                    "hands": [[{"rank": "10", "suit": "♠"}, {"rank": "9", "suit": "♥"}]],
+                    "hand_bets_cents": [1_000],
+                    "hand_statuses": ["stood"],
+                    "hand_outcomes": ["win"],
+                    "active_hand_index": 0,
+                    "has_split": False,
+                },
+                {
+                    "player_id": "guest",
+                    "name": "Guest",
+                    "status": "finished",
+                    "balance_cents": 99_500,
+                    "bet_cents": 500,
+                    "bet_chips": {"500": 1},
+                    "hands": [[{"rank": "10", "suit": "♣"}, {"rank": "8", "suit": "♦"}]],
+                    "hand_bets_cents": [500],
+                    "hand_statuses": ["stood"],
+                    "hand_outcomes": ["loss"],
+                    "active_hand_index": 0,
+                    "has_split": False,
+                },
+            ],
+        }
+
+        seats = _hosted_player_seats(view)
+        host_flash = seats[0].children[3].children[0]
+        guest_flash = seats[1].children[3].children[0]
+
+        self.assertEqual(host_flash.children, "Win! +$10")
+        self.assertIn("hosted-outcome-win", host_flash.className)
+        self.assertEqual(guest_flash.children, "Loss... -$5")
+        self.assertIn("hosted-outcome-loss", guest_flash.className)
+
+    def test_split_hand_labels_and_seat_highlight_persist(self) -> None:
+        view = {
+            "phase": "playing",
+            "viewer_player_id": "host",
+            "viewer_is_host": True,
+            "current_player_id": "host",
+            "players": [
+                {
+                    "player_id": "host",
+                    "name": "Host",
+                    "status": "playing",
+                    "balance_cents": 98_000,
+                    "bet_cents": 1_000,
+                    "hands": [
+                        [{"rank": "10", "suit": "♠"}, {"rank": "7", "suit": "♥"}],
+                        [{"rank": "8", "suit": "♣"}, {"rank": "9", "suit": "♦"}],
+                    ],
+                    "hand_statuses": ["stood", "playing"],
+                    "hand_outcomes": [],
+                    "active_hand_index": 1,
+                    "has_split": True,
+                },
+                {
+                    "player_id": "guest",
+                    "name": "Guest",
+                    "status": "playing",
+                    "balance_cents": 99_000,
+                    "bet_cents": 1_000,
+                    "hands": [[{"rank": "10", "suit": "♠"}, {"rank": "8", "suit": "♥"}]],
+                    "hand_statuses": ["playing"],
+                    "hand_outcomes": [],
+                    "active_hand_index": 0,
+                    "has_split": False,
+                },
+            ],
+        }
+
+        seats = _hosted_player_seats(view)
+        host_hand_views = seats[0].children[2].children
+
+        self.assertEqual(
+            [hand.children[0].children for hand in host_hand_views],
+            ["Hand 1: 17", "Hand 2: 17"],
+        )
+        self.assertEqual(
+            [hand.className for hand in host_hand_views],
+            ["split-hand-view", "split-hand-view active"],
+        )
+
+        view["current_player_id"] = "guest"
+        view["players"][0]["status"] = "done"
+        view["players"][0]["hand_statuses"] = ["stood", "stood"]
+        seats = _hosted_player_seats(view)
+        self.assertEqual(seats[0].className, "hosted-seat active")
 
     def trigger_callback(self, state: dict, changed_property: str) -> dict:
         callback_key, callback = next(
@@ -20,7 +633,7 @@ class DashSmokeTests(unittest.TestCase):
             for key, value in app.callback_map.items()
             if any(
                 output.component_id == "game-state"
-                for output in value["output"]
+                for output in callback_outputs(value)
             )
         )
         changed_id = changed_property.rsplit(".", 1)[0]
@@ -60,13 +673,55 @@ class DashSmokeTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response.get_json()["response"]
 
+    def test_solo_deal_rejects_non_ten_dollar_wager(self) -> None:
+        state = new_game_state()
+        state.update(
+            {
+                "balance_cents": 5_000,
+                "bet_cents": 1_500,
+                "table_chips": {"500": 1, "1000": 1},
+                "wager_settled": False,
+            }
+        )
+
+        result = self.trigger_callback(state, "deal-button.n_clicks")
+
+        self.assertEqual(result["game-state"]["data"]["phase"], "ready")
+        self.assertEqual(result["game-state"]["data"]["balance_cents"], 5_000)
+        self.assertIn("$10 increments", result["game-state"]["data"]["message"])
+        self.assertTrue(result["deal-button"]["disabled"])
+
+    def test_solo_all_in_caps_to_max_valid_wager(self) -> None:
+        state = new_game_state()
+        state["balance_cents"] = 2_500
+
+        result = self.trigger_callback(state, "all-in-button.n_clicks")
+
+        self.assertEqual(result["game-state"]["data"]["bet_cents"], 2_000)
+        self.assertEqual(
+            result["game-state"]["data"]["table_chips"], {"2000": 1}
+        )
+        self.assertEqual(
+            result["all-in-button"]["children"]["props"]["children"],
+            "Max Bet $20",
+        )
+
+    def test_solo_funding_is_available_below_minimum_wager(self) -> None:
+        state = new_game_state()
+        state["balance_cents"] = 500
+
+        result = self.trigger_callback(state, "clear-history-button.n_clicks")
+
+        self.assertEqual(result["balance-load-section"]["style"], {})
+        self.assertTrue(result["all-in-button"]["disabled"])
+
     def trigger_navigation(self, changed_property: str) -> dict:
         callback_key, callback = next(
             (key, value)
             for key, value in app.callback_map.items()
             if any(
                 output.component_id == "start-screen"
-                for output in value["output"]
+                for output in callback_outputs(value)
             )
         )
         changed_id = changed_property.rsplit(".", 1)[0]
@@ -114,7 +769,7 @@ class DashSmokeTests(unittest.TestCase):
             for key, value in app.callback_map.items()
             if any(
                 output.component_id == "lobby-session"
-                for output in value["output"]
+                for output in callback_outputs(value)
             )
         )
         changed_id = changed_property.rsplit(".", 1)[0]
@@ -166,7 +821,7 @@ class DashSmokeTests(unittest.TestCase):
             for key, value in app.callback_map.items()
             if any(
                 output.component_id == "lobby-code-display"
-                for output in value["output"]
+                for output in callback_outputs(value)
             )
         )
         inputs = [
@@ -421,6 +1076,7 @@ class DashSmokeTests(unittest.TestCase):
         self.assertTrue(result["game-state"]["data"]["dealer_deal_ready"])
         self.assertFalse(result["hit-button"]["disabled"])
         self.assertFalse(result["stand-button"]["disabled"])
+        self.assertEqual(result["betting-panel"]["style"]["display"], "none")
         self.assertEqual(result["hit-button"]["style"]["background"], "#f28c28")
         self.assertEqual(result["stand-button"]["style"]["background"], "#f28c28")
         self.assertEqual(result["split-button"]["style"]["display"], "none")
