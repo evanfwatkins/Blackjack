@@ -356,6 +356,8 @@ class HostedRound:
                 raise HostedGameError("Bets must be in $10 increments.")
             player["status"] = "ready"
         elif action == "sit-out":
+            if player.get("is_host"):
+                raise HostedGameError("The host cannot sit out a round.")
             player["bet_cents"] = 0
             player["bet_chips"] = {}
             player["status"] = "sitting_out"

@@ -1547,11 +1547,9 @@ app.index_string = """<!DOCTYPE html>
             .hosted-seat-wager { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
             .hosted-bet-stack { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
             .hosted-chip-stack { display: inline-flex; align-items: center; gap: 3px; }
-            .hosted-chip { position: relative; isolation: isolate; width: 54px; height: 54px; margin: 2px; display: inline-grid; place-items: center; flex: 0 0 auto; border: 6px dashed #ffffff; border-radius: 50%; background: transparent; color: #ffffff; font-family: Helvetica, Arial, sans-serif; font-size: 9px; font-weight: 700; line-height: 1; text-align: center; white-space: nowrap; text-shadow: 0 1px 2px #000; }
-            .hosted-chip::before { position: absolute; z-index: -1; inset: 0; margin: -8px; border-radius: 50%; background: var(--chip-color, #59655f); box-shadow: 0 3px 6px #0006; content: ''; }
-            .hosted-chip::after { position: absolute; z-index: -1; inset: 0; margin: 2px; border: 2px dashed #ffffff; border-radius: 50%; background: rgba(0, 0, 0, 0.4); content: ''; }
-            .hosted-chip.small { width: 46px; height: 46px; margin: 2px; border-width: 4px; font-size: 8px; }
-            .hosted-chip.small::before { margin: -6px; }
+            .hosted-chip { position: relative; isolation: isolate; width: 64px; height: 64px; margin: 2px; display: inline-grid; place-items: center; flex: 0 0 auto; border: 8px dashed #ffffff; border-radius: 50%; background: var(--chip-color, #59655f); box-shadow: 0 0 0 2px var(--chip-color, #59655f), 0 3px 6px #0006; color: #ffffff; font-family: Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 700; line-height: 1; text-align: center; white-space: nowrap; text-shadow: 0 1px 2px #000; }
+            .hosted-chip::after { position: absolute; z-index: -1; inset: 0; margin: 3px; border: 2px dashed #ffffff; border-radius: 50%; background: rgba(0, 0, 0, 0.4); content: ''; }
+            .hosted-chip.small { width: 54px; height: 54px; margin: 2px; border-width: 6px; font-size: 10.5px; letter-spacing: -0.02em; }
             .hosted-chip.small::after { margin: 2px; border-width: 1.5px; }
             .hosted-chip-count { color: #f2f5ef; font-size: 10px; }
             .hosted-bet-option { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
@@ -2194,7 +2192,8 @@ def _hosted_seat_controls(view: dict, player: dict) -> list:
                     disabled=player["bet_cents"] <= 0,
                 )
             )
-            action_buttons.append(_hosted_action_button("Sit Out", "sit-out"))
+            if not view["viewer_is_host"]:
+                action_buttons.append(_hosted_action_button("Sit Out", "sit-out"))
             if (
                 player["bet_cents"] > 0
                 and not is_valid_wager_cents(player["bet_cents"])

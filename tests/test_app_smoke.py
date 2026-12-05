@@ -427,17 +427,33 @@ class DashSmokeTests(unittest.TestCase):
         chip_stack = wager_view.children[1]
         self.assertEqual(len(chip_stack.children), 2)
         self.assertEqual(
-            [button.children for button in action_buttons[:3]],
-            ["Bet", "Clear Bet", "Sit Out"],
+            [button.children for button in action_buttons[:2]],
+            ["Bet", "Clear Bet"],
         )
         self.assertIn("all-in", seat_actions)
         self.assertIn("ready", seat_actions)
-        self.assertIn("sit-out", seat_actions)
+        self.assertNotIn("sit-out", seat_actions)
         self.assertIn("clear-bet", seat_actions)
         self.assertNotIn("deal", seat_actions)
         self.assertIn("leave", lobby_actions)
         self.assertIn("end", lobby_actions)
         self.assertEqual(round_controls, [])
+
+        guest_view = {
+            **view,
+            "viewer_player_id": "guest",
+            "viewer_is_host": False,
+        }
+        guest_seats = _hosted_player_seats(guest_view)
+        guest_action_buttons = guest_seats[1].children[3].children[1].children
+        self.assertEqual(
+            [button.children for button in guest_action_buttons[:3]],
+            ["Bet", "Clear Bet", "Sit Out"],
+        )
+        self.assertIn(
+            "sit-out",
+            [control.id["action"] for control in guest_action_buttons if hasattr(control, "id")],
+        )
 
         submitted_view = {
             **view,
@@ -516,8 +532,10 @@ class DashSmokeTests(unittest.TestCase):
             [CHIP_COLORS[500], CHIP_COLORS[1000]],
         )
 
-        self.assertIn(".hosted-chip::before", app.index_string)
+        self.assertIn("border: 8px dashed #ffffff;", app.index_string)
+        self.assertIn("border-width: 6px; font-size: 10.5px;", app.index_string)
         self.assertIn(".hosted-chip::after", app.index_string)
+        self.assertNotIn(".hosted-chip::before", app.index_string)
         self.assertIn("var(--chip-color, #59655f)", app.index_string)
         self.assertIn("isolation: isolate;", app.index_string)
 

@@ -108,6 +108,11 @@ class HostedRoundTests(unittest.TestCase):
         self.assertEqual(self.game.players[self.guest_id]["status"], "sitting_out")
         self.assertEqual(self.game.players[self.guest_id]["hands"], [])
 
+    def test_host_cannot_sit_out_round(self) -> None:
+        with self.assertRaisesRegex(HostedGameError, "host cannot sit out"):
+            self.game.act(self.host_id, "sit-out")
+        self.assertEqual(self.game.players[self.host_id]["status"], "betting")
+
     def test_player_can_go_all_in_during_betting(self) -> None:
         self.game.act(self.host_id, "all-in")
         view = self.game.view_for(self.host_id)
