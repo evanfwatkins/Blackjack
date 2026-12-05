@@ -182,6 +182,17 @@ class HostedRoundTests(unittest.TestCase):
         )
         self.assertEqual(submitted_host["bet_chips"], {"500": 2, "1000": 1})
 
+    def test_chip_cannot_make_max_bet_unfinishable(self) -> None:
+        player = self.game.players[self.host_id]
+        player["balance_cents"] = 98_500
+        player["bet_cents"] = 98_000
+        player["status"] = "betting"
+
+        with self.assertRaisesRegex(HostedGameError, "too little balance"):
+            self.game.act(self.host_id, "bet", 500)
+
+        self.assertEqual(player["bet_cents"], 98_000)
+
     def test_ready_rejects_wager_not_in_ten_dollar_increments(self) -> None:
         self.game.act(self.host_id, "bet", 500)
 

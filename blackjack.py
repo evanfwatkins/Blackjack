@@ -8,6 +8,16 @@ SUITS = ("♠", "♥", "♦", "♣")
 Card = Dict[str, str]
 INITIAL_BALANCE_CENTS = 0
 WAGER_STEP_CENTS = 1_000
+CHIP_DENOMINATIONS_CENTS = (
+    500,
+    1_000,
+    2_500,
+    5_000,
+    10_000,
+    50_000,
+    100_000,
+)
+MIN_CHIP_DENOMINATION_CENTS = 500
 FUNDING_AMOUNTS = (
     {"amount_cents": 1_000, "label": "$10", "level": "Beginner"},
     {"amount_cents": 2_500, "label": "$25", "level": "Junior Developer"},
@@ -23,6 +33,19 @@ def is_valid_wager_cents(amount_cents: int) -> bool:
 
 def max_valid_wager_cents(balance_cents: int) -> int:
     return max(0, balance_cents) // WAGER_STEP_CENTS * WAGER_STEP_CENTS
+
+
+def can_add_bet_chip_cents(
+    current_bet_cents: int, balance_cents: int, amount_cents: int
+) -> bool:
+    if amount_cents not in CHIP_DENOMINATIONS_CENTS:
+        return False
+    new_bet_cents = current_bet_cents + amount_cents
+    remaining_cents = balance_cents - new_bet_cents
+    return new_bet_cents <= balance_cents and (
+        is_valid_wager_cents(new_bet_cents)
+        or remaining_cents >= MIN_CHIP_DENOMINATION_CENTS
+    )
 
 
 FUNDING_QUESTIONS = (
@@ -871,6 +894,13 @@ def place_bet(state: dict, amount_cents: int) -> dict:
         return state
     if amount_cents > state["balance_cents"] - state["bet_cents"]:
         state["message"] = "Not enough balance for that chip."
+        return state
+    if amount_cents in CHIP_DENOMINATIONS_CENTS and not can_add_bet_chip_cents(
+        state["bet_cents"], state["balance_cents"], amount_cents
+    ):
+        state["message"] = (
+            "That chip would leave too little balance to complete a $10 bet."
+        )
         return state
     if (
         state.get("split_testing_mode")

@@ -12,6 +12,7 @@ from blackjack import (
     FUNDING_AMOUNTS,
     WAGER_STEP_CENTS,
     active_player_hand,
+    can_add_bet_chip_cents,
     clear_bet,
     clear_finished_hand,
     close_learning_summary,
@@ -2145,7 +2146,11 @@ def _hosted_seat_controls(view: dict, player: dict) -> list:
                         ],
                         "bet:{}".format(amount),
                         "load-chip hosted-bet-option",
-                        player["bet_cents"] + amount > player["balance_cents"],
+                        not can_add_bet_chip_cents(
+                            player["bet_cents"],
+                            player["balance_cents"],
+                            amount,
+                        ),
                     )
                 )
             bet_buttons.append(
@@ -2951,6 +2956,7 @@ def refresh_hosted_game_view(
     Output("balance-load-section", "style"),
     Output("all-in-button", "disabled"),
     Output("all-in-button", "children"),
+    Output({"type": "bet-chip", "value": ALL}, "disabled"),
     Output("clear-bet-button", "disabled"),
     Output("deal-button", "disabled"),
     Output("card-exit-timer", "disabled"),
@@ -3198,6 +3204,17 @@ def play_round(
         exit_timer_interval = state.get("card_exit_delay_ms", CARD_EXIT_DELAY_MS)
 
     in_round = state["phase"] == "playing"
+    bet_chip_disabled = [
+        state.get("hosted", False)
+        or state.get("summary_open", False)
+        or state["phase"] in ("playing", "finished")
+        or not can_add_bet_chip_cents(
+            state["bet_cents"],
+            state["balance_cents"],
+            amount,
+        )
+        for amount in BET_DENOMINATIONS_CENTS
+    ]
     funding_enabled = not state.get("hosted", False)
     can_add_funds = (
         funding_enabled
@@ -3285,6 +3302,7 @@ def play_round(
         or state["wager_settled"]
         or _solo_max_wager_cents(state) <= 0,
         _solo_all_in_button_label(state),
+        bet_chip_disabled,
         state["phase"] != "ready" or state["wager_settled"],
         in_round
         or state["wager_settled"]

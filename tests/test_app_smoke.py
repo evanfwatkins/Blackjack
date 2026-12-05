@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import patch
 
@@ -475,6 +476,33 @@ class DashSmokeTests(unittest.TestCase):
         self.assertEqual(buttons[-1].children[0].children, "Max Bet")
         self.assertEqual(buttons[-1].children[1].children, "$20")
 
+    def test_hosted_chip_that_cannot_complete_wager_is_disabled(self) -> None:
+        view = {
+            "phase": "betting",
+            "viewer_player_id": "host",
+            "viewer_is_host": True,
+            "current_player_id": None,
+            "players": [
+                {
+                    "player_id": "host",
+                    "name": "Host",
+                    "status": "betting",
+                    "balance_cents": 98_500,
+                    "bet_cents": 98_000,
+                    "bet_chips": {"98000": 1},
+                    "hands": [],
+                    "hand_statuses": [],
+                    "hand_outcomes": [],
+                    "active_hand_index": 0,
+                    "has_split": False,
+                },
+            ],
+        }
+
+        bet_buttons = _hosted_player_seats(view)[0].children[3].children[0].children
+
+        self.assertTrue(bet_buttons[0].disabled)
+
     def test_other_players_see_bailout_prompt_for_broke_seat(self) -> None:
         view = {
             "phase": "betting",
@@ -656,10 +684,28 @@ class DashSmokeTests(unittest.TestCase):
             }
             for item in callback["state"]
         ]
-        outputs = [
-            {"id": output.component_id, "property": output.component_property}
-            for output in callback["output"]
-        ]
+        outputs = []
+        for output in callback["output"]:
+            if (
+                isinstance(output.component_id, dict)
+                and output.component_id.get("type") == "bet-chip"
+            ):
+                outputs.append(
+                    [
+                        {
+                            "id": {"type": "bet-chip", "value": amount},
+                            "property": output.component_property,
+                        }
+                        for amount in (5, 10, 25, 50, 100, 500, 1000)
+                    ]
+                )
+            else:
+                outputs.append(
+                    {
+                        "id": output.component_id,
+                        "property": output.component_property,
+                    }
+                )
         response = self.client.post(
             "/_dash-update-component",
             json={
@@ -705,6 +751,26 @@ class DashSmokeTests(unittest.TestCase):
             result["all-in-button"]["children"]["props"]["children"],
             "Max Bet $20",
         )
+
+    def test_solo_chip_that_cannot_complete_wager_is_disabled(self) -> None:
+        state = new_game_state()
+        state.update(
+            {
+                "balance_cents": 98_500,
+                "bet_cents": 98_000,
+                "table_chips": {"98000": 1},
+                "wager_settled": False,
+            }
+        )
+
+        result = self.trigger_callback(state, "clear-history-button.n_clicks")
+        chip_state = {
+            json.loads(component_id)["value"]: props["disabled"]
+            for component_id, props in result.items()
+            if component_id.startswith('{"type":"bet-chip"')
+        }
+
+        self.assertTrue(chip_state[5])
 
     def test_solo_funding_is_available_below_minimum_wager(self) -> None:
         state = new_game_state()

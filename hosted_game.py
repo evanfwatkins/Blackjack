@@ -4,7 +4,9 @@ import time
 from typing import Callable, Dict, List, Optional
 
 from blackjack import (
+    CHIP_DENOMINATIONS_CENTS,
     WAGER_STEP_CENTS,
+    can_add_bet_chip_cents,
     hand_total,
     is_valid_wager_cents,
     max_valid_wager_cents,
@@ -14,7 +16,7 @@ from blackjack import (
 
 STARTING_BALANCE_CENTS = 100_000
 MAX_DONATION_CENTS = 500
-BET_DENOMINATIONS_CENTS = (500, 1_000, 2_500, 5_000, 10_000, 50_000, 100_000)
+BET_DENOMINATIONS_CENTS = CHIP_DENOMINATIONS_CENTS
 TURN_TIMEOUT_SECONDS = 30
 CARD_FLIP_DURATION_MS = 1000
 CARD_DEAL_PAUSE_MS = 250
@@ -333,6 +335,14 @@ class HostedRound:
                 raise HostedGameError("That chip value is not available.")
             if player["bet_cents"] + amount_cents > player["balance_cents"]:
                 raise HostedGameError("That bet exceeds your balance.")
+            if not can_add_bet_chip_cents(
+                player["bet_cents"],
+                player["balance_cents"],
+                amount_cents,
+            ):
+                raise HostedGameError(
+                    "That chip would leave too little balance to complete a $10 bet."
+                )
             player["bet_cents"] += amount_cents
             denomination = str(amount_cents)
             player["bet_chips"][denomination] = (

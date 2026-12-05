@@ -8,6 +8,7 @@ from blackjack import (
     FUNDING_QUESTIONS,
     answer_funding_question,
     can_hit_or_stand,
+    can_add_bet_chip_cents,
     can_split_hand,
     clear_bet,
     clear_finished_hand,
@@ -240,6 +241,30 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(state["balance_cents"], FUNDED_BALANCE_CENTS)
         self.assertFalse(state["wager_debited"])
         self.assertIn("$10 increments", state["message"])
+
+    def test_chip_cannot_leave_unbet_balance_too_small_to_complete_wager(self) -> None:
+        self.assertFalse(
+            can_add_bet_chip_cents(98_000, 98_500, 500)
+        )
+        self.assertTrue(
+            can_add_bet_chip_cents(98_000, 99_000, 500)
+        )
+
+    def test_solo_player_cannot_select_unfinishable_five_dollar_chip(self) -> None:
+        state = funded_game_state()
+        state.update(
+            {
+                "balance_cents": 98_500,
+                "bet_cents": 98_000,
+                "table_chips": {"98000": 1},
+                "wager_settled": False,
+            }
+        )
+
+        place_bet(state, 500)
+
+        self.assertEqual(state["bet_cents"], 98_000)
+        self.assertIn("too little balance", state["message"])
 
     def test_all_in_uses_max_valid_wager_and_preserves_remainder(self) -> None:
         state = funded_game_state()
