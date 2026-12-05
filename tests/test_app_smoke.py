@@ -4,8 +4,10 @@ from unittest.mock import patch
 
 from dash import no_update
 from app import (
+    BET_DENOMINATIONS_CENTS,
     CARD_DEAL_INTERVAL_MS,
     CARD_FLIP_DURATION_MS,
+    CHIP_COLORS,
     LAST_UPDATED_DATE,
     _hosted_card_animation_delays,
     _is_remove_player_click,
@@ -475,6 +477,49 @@ class DashSmokeTests(unittest.TestCase):
 
         self.assertEqual(buttons[-1].children[0].children, "Max Bet")
         self.assertEqual(buttons[-1].children[1].children, "$20")
+
+    def test_hosted_chips_use_layered_casino_chip_css_for_each_denomination(self) -> None:
+        view = {
+            "phase": "betting",
+            "viewer_player_id": "host",
+            "viewer_is_host": True,
+            "current_player_id": None,
+            "players": [
+                {
+                    "player_id": "host",
+                    "name": "Host",
+                    "status": "betting",
+                    "balance_cents": 2_500,
+                    "bet_cents": 1_500,
+                    "bet_chips": {"500": 1, "1000": 1},
+                    "hands": [],
+                    "hand_statuses": [],
+                    "hand_outcomes": [],
+                    "active_hand_index": 0,
+                    "has_split": False,
+                },
+            ],
+        }
+
+        seats = _hosted_player_seats(view)
+        bet_buttons = seats[0].children[3].children[0].children
+        for button, amount in zip(bet_buttons, BET_DENOMINATIONS_CENTS):
+            chip = button.children[1]
+            self.assertEqual(chip.className, "hosted-chip small")
+            self.assertEqual(chip.style["--chip-color"], CHIP_COLORS[amount])
+
+        self.assertEqual(bet_buttons[-1].children[1].style["--chip-color"], "#59655f")
+
+        wager_stack = seats[0].children[1].children[1].children[1]
+        self.assertEqual(
+            [stack.children[0].style["--chip-color"] for stack in wager_stack.children],
+            [CHIP_COLORS[500], CHIP_COLORS[1000]],
+        )
+
+        self.assertIn(".hosted-chip::before", app.index_string)
+        self.assertIn(".hosted-chip::after", app.index_string)
+        self.assertIn("var(--chip-color, #59655f)", app.index_string)
+        self.assertIn("isolation: isolate;", app.index_string)
 
     def test_hosted_chip_that_cannot_complete_wager_is_disabled(self) -> None:
         view = {
