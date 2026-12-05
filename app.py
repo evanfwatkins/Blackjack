@@ -44,6 +44,7 @@ from hosted_game import (
     CARD_DEAL_PAUSE_MS,
     CARD_FLIP_DURATION_MS,
     MAX_DONATION_CENTS,
+    TURN_TIMEOUT_SECONDS,
     initial_deal_animation_duration_ms,
 )
 from lobbies import MAX_PLAYERS, LobbyError, LobbyManager
@@ -2855,7 +2856,9 @@ def refresh_hosted_game_view(
     turn_message = (
         "Dealing cards..."
         if initial_deal or not controls_ready
-        else "{} has the turn. Act within 30 seconds.".format(active_player)
+        else "{} has the turn. Act within {} seconds.".format(
+            active_player, TURN_TIMEOUT_SECONDS
+        )
         if active_player
         else ""
     )
