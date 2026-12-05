@@ -82,6 +82,51 @@ class LobbyManagerTests(unittest.TestCase):
         with self.assertRaisesRegex(LobbyError, "six-character"):
             self.manager.join_lobby("bad", "Guest")
 
+    def test_host_can_start_with_one_player_and_view_shared_game_state(self) -> None:
+        host = self.create_host()
+
+        self.manager.start_game(host["code"], host["player_token"])
+
+        view = self.manager.get_game_view(host["code"], host["player_token"])
+        self.assertEqual(view["phase"], "betting")
+        self.assertTrue(view["is_host"])
+        self.assertEqual(len(view["players"]), 1)
+
+    def test_players_can_join_between_rounds_but_not_during_a_hand(self) -> None:
+        host = self.create_host()
+        self.manager.start_game(host["code"], host["player_token"])
+        self.manager.game_action(
+            host["code"], host["player_token"], "bet", amount_cents=500
+        )
+        self.manager.game_action(host["code"], host["player_token"], "ready")
+        self.manager.deal_round(host["code"], host["player_token"])
+
+        with self.assertRaisesRegex(LobbyError, "after the current hand"):
+            self.manager.join_lobby(host["code"], "Late player")
+
+    def test_stale_revisions_reject_duplicate_game_actions(self) -> None:
+        host = self.create_host()
+        self.manager.start_game(host["code"], host["player_token"])
+        revision = self.manager.get_game_view(
+            host["code"], host["player_token"]
+        )["lobby_revision"]
+
+        self.manager.game_action(
+            host["code"],
+            host["player_token"],
+            "bet",
+            amount_cents=500,
+            expected_revision=revision,
+        )
+        with self.assertRaisesRegex(LobbyError, "out of date"):
+            self.manager.game_action(
+                host["code"],
+                host["player_token"],
+                "bet",
+                amount_cents=500,
+                expected_revision=revision,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

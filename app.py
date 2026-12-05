@@ -29,6 +29,7 @@ from blackjack import (
     stand,
     start_round,
 )
+from hosted_game import BET_DENOMINATIONS_CENTS
 from lobbies import MAX_PLAYERS, LobbyError, LobbyManager
 
 app = Dash(__name__, title="</CodeBlackJack>")
@@ -456,9 +457,16 @@ app.layout = html.Div(
         ),
         dcc.Store(id="lobby-session", storage_type="session", data={}),
         dcc.Store(id="lobby-view-revision", data=None),
+        dcc.Store(id="game-view-revision", data=None),
         dcc.Interval(
             id="lobby-refresh",
             interval=5000,
+            n_intervals=0,
+            disabled=True,
+        ),
+        dcc.Interval(
+            id="game-refresh",
+            interval=1000,
             n_intervals=0,
             disabled=True,
         ),
@@ -640,12 +648,63 @@ app.layout = html.Div(
                             id="host-lobby-controls",
                             style={"display": "none", "marginTop": "10px"},
                         ),
+                        html.Div(
+                            html.Button(
+                                "Start game",
+                                id="start-hosted-game-button",
+                                n_clicks=0,
+                                className="deal-button",
+                            ),
+                            id="start-hosted-game-controls",
+                            style={"marginTop": "10px"},
+                        ),
                     ],
                     className="lobby-content",
                 )
             ],
             id="lobby-screen",
             className="start-shell",
+            style={"display": "none"},
+        ),
+        html.Section(
+            [
+                html.Div(
+                    [
+                        html.Div(
+                            [
+                                html.Div("HOSTED TABLE", className="start-kicker"),
+                                html.H1("Lobby", id="hosted-game-code", className="start-title"),
+                                html.P(id="hosted-round-message", className="start-description"),
+                                html.P(id="hosted-turn-message", className="lobby-status"),
+                            ],
+                            className="hosted-game-heading",
+                        ),
+                        html.Section(
+                            [
+                                html.Div("DEALER", className="hand-name"),
+                                html.Div(id="hosted-dealer-score", className="hand-score"),
+                                html.Div(id="hosted-dealer-cards", className="hand-area"),
+                            ],
+                            className="hosted-dealer-panel",
+                        ),
+                        html.Div(id="hosted-player-seats", className="hosted-player-grid"),
+                        html.Div(
+                            id="hosted-round-controls",
+                            className="hosted-round-controls",
+                        ),
+                        html.Details(
+                            [
+                                html.Summary("My transaction history"),
+                                html.Div(id="hosted-player-history", className="history-content"),
+                            ],
+                            className="history-panel",
+                        ),
+                    ],
+                    className="hosted-game-content",
+                )
+            ],
+            id="hosted-game-screen",
+            className="hosted-game-shell",
             style={"display": "none"},
         ),
         html.Div(
@@ -1284,6 +1343,24 @@ app.index_string = """<!DOCTYPE html>
             .lobby-code-input { text-transform: uppercase; }
             .lobby-status { margin: 12px 0; color: #b6c2b9; font-size: 13px; line-height: 1.5; }
             .lobby-content { width: min(100%, 620px); margin: 0 auto; }
+            .hosted-game-shell { min-height: 100vh; padding: 32px 18px; background: radial-gradient(ellipse at 50% 12%, #173c31 0%, #0b1712 48%, #080d0c 78%); color: #f2f5ef; }
+            .hosted-game-content { width: min(100%, 1080px); margin: 0 auto; }
+            .hosted-game-heading { text-align: center; margin-bottom: 20px; }
+            .hosted-game-heading .start-title { margin-bottom: 4px; }
+            .hosted-dealer-panel { display: grid; justify-items: center; gap: 6px; min-height: 190px; padding: 18px; border: 1px solid #ffffff20; border-radius: 8px; background: #111a17; }
+            .hosted-dealer-panel .hand-area { width: 100%; margin: 4px 0; }
+            .hosted-player-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 12px; margin: 14px 0; }
+            .hosted-seat { min-width: 0; padding: 14px; border: 1px solid #ffffff20; border-radius: 8px; background: #111a17; }
+            .hosted-seat.active { border-color: #d9bd78; box-shadow: inset 0 0 0 1px #d9bd7840; }
+            .hosted-seat-top { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+            .hosted-seat-name { font-weight: 700; }
+            .hosted-seat-state { color: #94a39b; font-size: 11px; text-transform: uppercase; }
+            .hosted-seat-bank { display: flex; justify-content: space-between; gap: 8px; color: #b6c2b9; font-size: 12px; }
+            .hosted-seat .hand-area { height: auto; min-height: 104px; flex-wrap: wrap; gap: 5px; }
+            .hosted-round-controls { min-height: 70px; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin: 16px 0; padding: 12px; border-top: 1px solid #ffffff20; border-bottom: 1px solid #ffffff20; }
+            .hosted-round-controls button { min-width: 0; }
+            .hosted-exit-controls { display: flex; justify-content: center; gap: 8px; }
+            .hosted-seat-history { margin-top: 8px; color: #94a39b; font-size: 12px; }
             .lobby-player-list { display: grid; gap: 8px; margin-top: 12px; }
             .lobby-player { min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 12px; border: 1px solid #ffffff20; border-radius: 6px; background: #080d0c; }
             .lobby-player-name { min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
@@ -1299,6 +1376,8 @@ app.index_string = """<!DOCTYPE html>
                 .mode-grid { grid-template-columns: minmax(0, 1fr); }
                 .mode-tile { min-height: 128px; }
                 .lobby-player { align-items: flex-start; }
+                .hosted-game-shell { padding: 24px 12px; }
+                .hosted-dealer-panel { min-height: 160px; }
             }
       @media (min-width: 761px) and (max-height: 960px) {
         .game-heading { margin: 14px 0 10px; }
@@ -1433,7 +1512,9 @@ app.index_string = """<!DOCTYPE html>
     Output("host-lobby-panel", "style"),
     Output("join-lobby-panel", "style"),
     Output("lobby-screen", "style"),
+    Output("hosted-game-screen", "style"),
     Output("lobby-refresh", "disabled"),
+    Output("game-refresh", "disabled"),
     Input("solo-play-button", "n_clicks"),
     Input("host-lobby-button", "n_clicks"),
     Input("join-lobby-button", "n_clicks"),
@@ -1441,6 +1522,9 @@ app.index_string = """<!DOCTYPE html>
     Input("join-back-button", "n_clicks"),
     Input("back-to-modes-button", "n_clicks"),
     Input("lobby-session", "data"),
+    Input("lobby-refresh", "n_intervals"),
+    State("lobby-screen", "style"),
+    State("hosted-game-screen", "style"),
 )
 def navigate_application(
     solo_clicks: int,
@@ -1450,17 +1534,31 @@ def navigate_application(
     join_back_clicks: int,
     game_back_clicks: int,
     lobby_session: Optional[dict],
+    lobby_intervals: int,
+    current_lobby_style: Optional[dict],
+    current_hosted_game_style: Optional[dict],
 ) -> tuple:
     action = ctx.triggered_id
     if action in (None, "lobby-session"):
         if lobby_session and lobby_session.get("code"):
+            game_started = False
+            try:
+                game_started = bool(
+                    lobby_manager.get_lobby(
+                        lobby_session["code"], lobby_session["player_token"]
+                    ).get("game_started")
+                )
+            except (LobbyError, KeyError, TypeError):
+                pass
             return (
                 {"display": "none"},
                 {"display": "none"},
                 {"display": "none"},
                 {"display": "none"},
-                {"display": "block"},
+                {"display": "none" if game_started else "block"},
+                {"display": "block" if game_started else "none"},
                 False,
+                not game_started,
             )
         return (
             {"display": "grid"},
@@ -1468,7 +1566,33 @@ def navigate_application(
             {"display": "none"},
             {"display": "none"},
             {"display": "none"},
+            {"display": "none"},
             True,
+            True,
+        )
+    if action == "lobby-refresh" and lobby_session and lobby_session.get("code"):
+        game_started = False
+        try:
+            game_started = bool(
+                lobby_manager.get_lobby(
+                    lobby_session["code"], lobby_session["player_token"]
+                ).get("game_started")
+            )
+        except (LobbyError, KeyError, TypeError):
+            pass
+        if game_started and (current_hosted_game_style or {}).get("display") == "block":
+            return (no_update,) * 8
+        if not game_started and (current_lobby_style or {}).get("display") == "block":
+            return (no_update,) * 8
+        return (
+            {"display": "none"},
+            {"display": "none"},
+            {"display": "none"},
+            {"display": "none"},
+            {"display": "none" if game_started else "block"},
+            {"display": "block" if game_started else "none"},
+            False,
+            not game_started,
         )
     if action == "solo-play-button":
         return (
@@ -1477,6 +1601,8 @@ def navigate_application(
             {"display": "none"},
             {"display": "none"},
             {"display": "none"},
+            {"display": "none"},
+            True,
             True,
         )
     if action == "host-lobby-button":
@@ -1486,6 +1612,8 @@ def navigate_application(
             {"display": "block"},
             {"display": "none"},
             {"display": "none"},
+            {"display": "none"},
+            True,
             True,
         )
     if action == "join-lobby-button":
@@ -1495,6 +1623,8 @@ def navigate_application(
             {"display": "none"},
             {"display": "block"},
             {"display": "none"},
+            {"display": "none"},
+            True,
             True,
         )
     return (
@@ -1503,6 +1633,8 @@ def navigate_application(
         {"display": "none"},
         {"display": "none"},
         {"display": "none"},
+        {"display": "none"},
+        True,
         True,
     )
 
@@ -1524,11 +1656,14 @@ def _is_remove_player_click(action: object, click_count: object) -> bool:
     Input("join-lobby-submit", "n_clicks"),
     Input("leave-lobby-button", "n_clicks"),
     Input("end-lobby-button", "n_clicks"),
+    Input("start-hosted-game-button", "n_clicks"),
     Input({"type": "remove-player", "player_id": ALL}, "n_clicks"),
+    Input({"type": "hosted-action", "action": ALL}, "n_clicks"),
     State("host-player-name", "value"),
     State("join-player-name", "value"),
     State("lobby-code-input", "value"),
     State("lobby-session", "data"),
+    State("game-view-revision", "data"),
     prevent_initial_call=True,
 )
 def manage_lobby_actions(
@@ -1536,11 +1671,14 @@ def manage_lobby_actions(
     join_clicks: int,
     leave_clicks: int,
     end_clicks: int,
+    start_game_clicks: int,
     remove_clicks: list,
+    hosted_action_clicks: list,
     host_name: Optional[str],
     join_name: Optional[str],
     room_code: Optional[str],
     session: Optional[dict],
+    game_revision: Optional[int],
 ) -> tuple:
     session = session if isinstance(session, dict) else {}
     action = ctx.triggered_id
@@ -1558,10 +1696,60 @@ def manage_lobby_actions(
         elif action == "end-lobby-button":
             lobby_manager.end_lobby(session["code"], session["player_token"])
             return {}, "", {"display": "none"}
-        elif _is_remove_player_click(
-            action,
-            ctx.triggered[0].get("value") if ctx.triggered else 0,
-        ):
+        elif action == "start-hosted-game-button":
+            lobby_manager.start_game(session["code"], session["player_token"])
+            session = dict(session)
+            session["game_started"] = True
+            return session, "", {"display": "none"}
+        elif isinstance(action, dict) and action.get("type") == "hosted-action":
+            click_count = ctx.triggered[0].get("value") if ctx.triggered else 0
+            if not isinstance(click_count, int) or click_count <= 0:
+                return no_update, no_update, no_update
+            action_name = action.get("action", "")
+            if action_name == "leave":
+                lobby_manager.leave_lobby(session["code"], session["player_token"])
+                return {}, "", {"display": "none"}
+            if action_name == "end":
+                lobby_manager.end_lobby(session["code"], session["player_token"])
+                return {}, "", {"display": "none"}
+            if action_name.startswith("remove:"):
+                lobby_manager.remove_player(
+                    session["code"],
+                    session["player_token"],
+                    action_name.split(":", 1)[1],
+                )
+                return session, "Player removed.", {"display": "block"}
+            if not isinstance(game_revision, int):
+                raise LobbyError("Wait for the current table state before acting.")
+            if action_name == "deal":
+                lobby_manager.deal_round(
+                    session["code"], session["player_token"], game_revision
+                )
+            elif action_name == "next":
+                lobby_manager.next_round(
+                    session["code"], session["player_token"], game_revision
+                )
+            elif action_name.startswith("bet:"):
+                amount = int(action_name.split(":", 1)[1])
+                lobby_manager.game_action(
+                    session["code"],
+                    session["player_token"],
+                    "bet",
+                    amount,
+                    game_revision,
+                )
+            else:
+                lobby_manager.game_action(
+                    session["code"],
+                    session["player_token"],
+                    action_name,
+                    expected_revision=game_revision,
+                )
+            return session, "", {"display": "none"}
+        elif isinstance(action, dict) and action.get("type") == "remove-player":
+            click_count = ctx.triggered[0].get("value") if ctx.triggered else 0
+            if not isinstance(click_count, int) or click_count <= 0:
+                return no_update, no_update, no_update
             lobby_manager.remove_player(
                 session["code"],
                 session["player_token"],
@@ -1569,7 +1757,7 @@ def manage_lobby_actions(
             )
             return session, "Player removed.", {"display": "block"}
         return session, "", {"display": "none"}
-    except (LobbyError, KeyError) as error:
+    except (LobbyError, KeyError, ValueError) as error:
         return session, str(error), {"display": "block"}
 
 
@@ -1579,6 +1767,7 @@ def manage_lobby_actions(
     Output("lobby-status-text", "children"),
     Output("lobby-players", "children"),
     Output("host-lobby-controls", "style"),
+    Output("start-hosted-game-controls", "style"),
     Output("lobby-view-revision", "data"),
     Input("lobby-refresh", "n_intervals"),
     Input("lobby-session", "data"),
@@ -1596,6 +1785,7 @@ def refresh_lobby_view(
             "No active lobby.",
             [],
             {"display": "none"},
+            {"display": "none"},
             None,
         )
     try:
@@ -1603,13 +1793,20 @@ def refresh_lobby_view(
             session["code"], session["player_token"]
         )
     except (LobbyError, KeyError) as error:
+        unavailable_revision = {
+            "code": session.get("code"),
+            "unavailable": str(error),
+        }
+        if unavailable_revision == previous_revision:
+            return (no_update,) * 7
         return (
             session.get("code", "LOBBY"),
             "",
             "This lobby is unavailable: {}".format(error),
             [],
             {"display": "none"},
-            None,
+            {"display": "none"},
+            unavailable_revision,
         )
 
     players = []
@@ -1644,17 +1841,325 @@ def refresh_lobby_view(
         "Share this six-character code. Players: {}/{}. The lobby expires 20 minutes after creation."
     ).format(player_count, MAX_PLAYERS)
     host_controls_style = {"display": "block"} if lobby["is_host"] else {"display": "none"}
-    current_revision = {"code": lobby["code"], "revision": lobby["revision"]}
-    players_output = (
-        no_update if current_revision == previous_revision else players
+    start_controls_style = (
+        {"display": "block"}
+        if lobby["is_host"] and not lobby["game_started"]
+        else {"display": "none"}
     )
+    current_revision = {"code": lobby["code"], "revision": lobby["revision"]}
+    if current_revision == previous_revision:
+        return (
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+        )
     return (
         lobby["code"],
         role_text,
         status_text,
-        players_output,
+        players,
         host_controls_style,
+        start_controls_style,
         current_revision,
+    )
+
+
+def _hosted_action_button(
+    label: str,
+    action: str,
+    class_name: str = "secondary-button",
+    disabled: bool = False,
+) -> html.Button:
+    return html.Button(
+        label,
+        id={"type": "hosted-action", "action": action},
+        n_clicks=0,
+        disabled=disabled,
+        className=class_name,
+    )
+
+
+def _hosted_controls(view: dict) -> list:
+    viewer_id = view["viewer_player_id"]
+    players = {player["player_id"]: player for player in view["players"]}
+    viewer = players[viewer_id]
+    controls = []
+
+    if view["phase"] == "betting":
+        if viewer["status"] == "betting":
+            for amount in BET_DENOMINATIONS_CENTS:
+                controls.append(
+                    _hosted_action_button(
+                        "${:,.0f}".format(amount / 100),
+                        "bet:{}".format(amount),
+                        "load-chip",
+                        viewer["bet_cents"] + amount > viewer["balance_cents"],
+                    )
+                )
+            controls.append(
+                _hosted_action_button(
+                    "Ready",
+                    "ready",
+                    "deal-button",
+                    viewer["bet_cents"] <= 0,
+                )
+            )
+            controls.append(_hosted_action_button("Sit out", "sit-out"))
+        elif viewer["status"] == "ready":
+            controls.append(html.Span("Your bet is locked in."))
+        else:
+            controls.append(html.Span("You are sitting out this round."))
+
+        if view["viewer_is_host"]:
+            ready_players = [
+                player for player in view["players"]
+                if player["status"] == "ready"
+            ]
+            all_decided = all(
+                player["status"] in ("ready", "sitting_out")
+                for player in view["players"]
+            )
+            controls.append(
+                _hosted_action_button(
+                    "Deal cards",
+                    "deal",
+                    "deal-button",
+                    not all_decided or not ready_players,
+                )
+            )
+    elif view["phase"] == "playing":
+        if view["current_player_id"] == viewer_id:
+            controls.extend(
+                [
+                    _hosted_action_button("Hit", "hit", "deal-button"),
+                    _hosted_action_button("Stand", "stand"),
+                ]
+            )
+            if (
+                not viewer["has_split"]
+                and len(viewer["hands"]) == 1
+                and len(viewer["hands"][0]) == 2
+                and viewer["hands"][0][0]["rank"]
+                == viewer["hands"][0][1]["rank"]
+                and viewer["balance_cents"] >= viewer["hand_bets_cents"][0]
+            ):
+                controls.append(_hosted_action_button("Split", "split"))
+        else:
+            controls.append(html.Span("Waiting for the active player."))
+    elif view["phase"] == "finished":
+        controls.append(html.Span("Round complete. Check your hand history below."))
+        if view["viewer_is_host"]:
+            controls.append(
+                _hosted_action_button("Next round", "next", "deal-button")
+            )
+
+    controls.append(_hosted_action_button("Leave lobby", "leave"))
+    if view["viewer_is_host"]:
+        controls.append(_hosted_action_button("End lobby", "end"))
+    return controls
+
+
+def _hosted_player_seats(view: dict) -> list:
+    seats = []
+    for player in view["players"]:
+        is_current = player["player_id"] == view["current_player_id"]
+        status_label = {
+            "betting": "Choosing bet",
+            "ready": "Ready",
+            "sitting_out": "Sitting out",
+            "playing": "Playing",
+            "done": "Hand complete",
+            "finished": "Round complete",
+        }.get(player["status"], player["status"].replace("_", " ").title())
+        hand_views = []
+        if player["hands"]:
+            for index, hand in enumerate(player["hands"]):
+                current_hand = is_current and index == player["active_hand_index"]
+                hand_status = player["hand_statuses"][index]
+                cards = _hand_cards(hand)
+                outcome = (
+                    " · {}".format(player["hand_outcomes"][index].title())
+                    if index < len(player["hand_outcomes"])
+                    else " · {}".format(hand_status.title())
+                    if hand_status != "playing"
+                    else ""
+                )
+                hand_views.append(
+                    html.Div(
+                        [
+                            html.Div(
+                                "Hand {} · {}{}".format(
+                                    index + 1,
+                                    hand_total(hand),
+                                    outcome,
+                                ),
+                                className="split-hand-label",
+                            ),
+                            html.Div(cards, className="split-hand-cards"),
+                        ],
+                        className=(
+                            "split-hand-view active"
+                            if current_hand
+                            else "split-hand-view"
+                        ),
+                    )
+                )
+        else:
+            hand_views = [
+                html.Div("Cards are dealt when the host starts the round.", className="lobby-status")
+            ]
+
+        seat_children = [
+            html.Div(
+                [
+                    html.Span(player["name"], className="hosted-seat-name"),
+                    html.Span(status_label, className="hosted-seat-state"),
+                ],
+                className="hosted-seat-top",
+            ),
+            html.Div(
+                [
+                    html.Span("Balance ${:,.2f}".format(player["balance_cents"] / 100)),
+                    html.Span("Bet ${:,.2f}".format(player["bet_cents"] / 100)),
+                ],
+                className="hosted-seat-bank",
+            ),
+            html.Div(hand_views, className="split-hand-container"),
+        ]
+        if view["viewer_is_host"] and player["player_id"] != view["viewer_player_id"]:
+            seat_children.append(
+                _hosted_action_button(
+                    "Remove player",
+                    "remove:{}".format(player["player_id"]),
+                )
+            )
+        seats.append(
+            html.Section(
+                seat_children,
+                className="hosted-seat active" if is_current else "hosted-seat",
+            )
+        )
+    return seats
+
+
+def _hosted_history(records: list) -> object:
+    if not records:
+        return html.Div("No completed hands yet.", className="lobby-status")
+    return html.Table(
+        [
+            html.Thead(html.Tr([html.Th("Your hand"), html.Th("Dealer"), html.Th("Result")])),
+            html.Tbody(
+                [
+                    html.Tr(
+                        [
+                            html.Td(record["player"]),
+                            html.Td(record["dealer"]),
+                            html.Td(record["result"]),
+                        ]
+                    )
+                    for record in reversed(records)
+                ]
+            ),
+        ],
+        className="history-table",
+    )
+
+
+@app.callback(
+    Output("hosted-game-code", "children"),
+    Output("hosted-round-message", "children"),
+    Output("hosted-turn-message", "children"),
+    Output("hosted-dealer-score", "children"),
+    Output("hosted-dealer-cards", "children"),
+    Output("hosted-player-seats", "children"),
+    Output("hosted-round-controls", "children"),
+    Output("hosted-player-history", "children"),
+    Output("game-view-revision", "data"),
+    Input("game-refresh", "n_intervals"),
+    Input("lobby-session", "data"),
+    State("game-view-revision", "data"),
+)
+def refresh_hosted_game_view(
+    intervals: int,
+    session: Optional[dict],
+    previous_revision: object,
+) -> tuple:
+    if not isinstance(session, dict) or not session.get("code"):
+        return "HOSTED TABLE", "", "", "", [], [], [], [], None
+    try:
+        view = lobby_manager.get_game_view(
+            session["code"], session["player_token"]
+        )
+    except (LobbyError, KeyError, TypeError) as error:
+        unavailable_revision = {
+            "code": session.get("code"),
+            "unavailable": str(error),
+        }
+        if unavailable_revision == previous_revision:
+            return (no_update,) * 9
+        return (
+            session.get("code", "HOSTED TABLE"),
+            "",
+            str(error),
+            "",
+            [],
+            [],
+            [],
+            [],
+            unavailable_revision,
+        )
+    if view is None:
+        waiting_revision = {"code": session["code"], "waiting": True}
+        if waiting_revision == previous_revision:
+            return (no_update,) * 9
+        return (
+            session["code"],
+            "Waiting for the host to start the game.",
+            "",
+            "Total —",
+            [],
+            [],
+            [],
+            [],
+            waiting_revision,
+        )
+
+    revision = view["lobby_revision"]
+    changed = revision != previous_revision
+    dealer_cards = [_card_face(card) for card in view["dealer"]]
+    if view["dealer_hidden"]:
+        dealer_cards.append(_card_face({"rank": "", "suit": "♠"}, hidden=True))
+    active_player = next(
+        (
+            player["name"]
+            for player in view["players"]
+            if player["player_id"] == view["current_player_id"]
+        ),
+        None,
+    )
+    turn_message = (
+        "{} has the turn. Act within 30 seconds.".format(active_player)
+        if active_player
+        else ""
+    )
+    return (
+        view["code"] if changed else no_update,
+        view["message"] if changed else no_update,
+        turn_message if changed else no_update,
+        (
+            "Total {}".format(view["dealer_total"])
+            if changed and view["dealer"]
+            else "Total —" if changed else no_update
+        ),
+        dealer_cards if changed else no_update,
+        _hosted_player_seats(view) if changed else no_update,
+        _hosted_controls(view) if changed else no_update,
+        _hosted_history(view["viewer_history"]) if changed else no_update,
+        revision if changed else no_update,
     )
 
 

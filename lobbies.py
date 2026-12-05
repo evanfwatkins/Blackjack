@@ -6,6 +6,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
+from hosted_game import HostedGameError, HostedRound
+
 
 LOBBY_TTL_SECONDS = 20 * 60
 MAX_PLAYERS = 4
@@ -31,6 +33,7 @@ class Lobby:
     host_player_id: str
     players: Dict[str, LobbyPlayer] = field(default_factory=dict)
     revision: int = 1
+    game: Optional[HostedRound] = None
 
 
 class LobbyManager:
@@ -60,10 +63,20 @@ class LobbyManager:
         normalized_code = self._normalize_code(code)
         with self._lock:
             lobby = self._get_lobby(normalized_code)
+            if lobby.game and lobby.game.phase == "playing":
+                raise LobbyError("You can join after the current hand is complete.")
             if len(lobby.players) >= MAX_PLAYERS:
                 raise LobbyError("This lobby is full.")
             player = self._new_player(clean_name)
             lobby.players[player.player_id] = player
+            if lobby.game:
+                lobby.game.add_player(
+                    {
+                        "player_id": player.player_id,
+                        "name": player.name,
+                        "is_host": False,
+                    }
+                )
             lobby.revision += 1
             return self._session_data(normalized_code, player)
 
@@ -85,6 +98,8 @@ class LobbyManager:
                 ],
                 "expires_at": lobby.created_at + LOBBY_TTL_SECONDS,
                 "revision": lobby.revision,
+                "game_started": lobby.game is not None,
+                "game_phase": lobby.game.phase if lobby.game else None,
             }
 
     def remove_player(
@@ -103,6 +118,8 @@ class LobbyManager:
             if player_id not in lobby.players:
                 raise LobbyError("That player is no longer in the lobby.")
             del lobby.players[player_id]
+            if lobby.game:
+                lobby.game.remove_player(player_id)
             lobby.revision += 1
 
     def leave_lobby(self, code: str, player_token: str) -> bool:
@@ -114,6 +131,8 @@ class LobbyManager:
                 del self._lobbies[normalized_code]
                 return True
             del lobby.players[player.player_id]
+            if lobby.game:
+                lobby.game.remove_player(player.player_id)
             lobby.revision += 1
             return False
 
@@ -125,6 +144,108 @@ class LobbyManager:
             if host.player_id != lobby.host_player_id:
                 raise LobbyError("Only the host can end this lobby.")
             del self._lobbies[normalized_code]
+
+    def start_game(self, code: str, host_token: str) -> None:
+        normalized_code = self._normalize_code(code)
+        with self._lock:
+            lobby = self._get_lobby(normalized_code)
+            host = self._find_player(lobby, host_token)
+            if host.player_id != lobby.host_player_id:
+                raise LobbyError("Only the host can start the game.")
+            if lobby.game is not None:
+                raise LobbyError("The game has already started.")
+            players = [
+                {
+                    "player_id": player.player_id,
+                    "name": player.name,
+                    "is_host": player.player_id == lobby.host_player_id,
+                }
+                for player in lobby.players.values()
+            ]
+            lobby.game = HostedRound(players, clock=self._clock)
+            lobby.revision += 1
+
+    def deal_round(
+        self,
+        code: str,
+        host_token: str,
+        expected_revision: Optional[int] = None,
+    ) -> None:
+        normalized_code = self._normalize_code(code)
+        with self._lock:
+            lobby = self._get_lobby(normalized_code)
+            host = self._find_player(lobby, host_token)
+            if host.player_id != lobby.host_player_id:
+                raise LobbyError("Only the host can deal the round.")
+            self._check_revision(lobby, expected_revision)
+            if lobby.game is None:
+                raise LobbyError("Start the game before dealing.")
+            try:
+                lobby.game.deal(host.player_id)
+            except HostedGameError as error:
+                raise LobbyError(str(error)) from error
+            lobby.revision += 1
+
+    def next_round(
+        self,
+        code: str,
+        host_token: str,
+        expected_revision: Optional[int] = None,
+    ) -> None:
+        normalized_code = self._normalize_code(code)
+        with self._lock:
+            lobby = self._get_lobby(normalized_code)
+            host = self._find_player(lobby, host_token)
+            if host.player_id != lobby.host_player_id:
+                raise LobbyError("Only the host can start the next round.")
+            self._check_revision(lobby, expected_revision)
+            if lobby.game is None:
+                raise LobbyError("Start the game before starting a round.")
+            try:
+                lobby.game.next_round(host.player_id)
+            except HostedGameError as error:
+                raise LobbyError(str(error)) from error
+            lobby.revision += 1
+
+    def game_action(
+        self,
+        code: str,
+        player_token: str,
+        action: str,
+        amount_cents: int = 0,
+        expected_revision: Optional[int] = None,
+    ) -> None:
+        normalized_code = self._normalize_code(code)
+        with self._lock:
+            lobby = self._get_lobby(normalized_code)
+            player = self._find_player(lobby, player_token)
+            self._check_revision(lobby, expected_revision)
+            if lobby.game is None:
+                raise LobbyError("The host has not started the game yet.")
+            try:
+                lobby.game.act(player.player_id, action, amount_cents)
+            except HostedGameError as error:
+                raise LobbyError(str(error)) from error
+            lobby.revision += 1
+
+    def get_game_view(self, code: str, player_token: str) -> Optional[dict]:
+        normalized_code = self._normalize_code(code)
+        with self._lock:
+            lobby = self._get_lobby(normalized_code)
+            player = self._find_player(lobby, player_token)
+            if lobby.game is None:
+                return None
+            changed = lobby.game.auto_stand_if_due()
+            if changed:
+                lobby.revision += 1
+            try:
+                view = lobby.game.view_for(player.player_id)
+            except HostedGameError as error:
+                raise LobbyError(str(error)) from error
+            view["code"] = lobby.code
+            view["lobby_revision"] = lobby.revision
+            view["is_host"] = player.player_id == lobby.host_player_id
+            return view
 
     def _remove_expired(self) -> None:
         now = self._clock()
@@ -150,6 +271,11 @@ class LobbyManager:
             if secrets.compare_digest(player.token, token):
                 return player
         raise LobbyError("Your player session is no longer in this lobby.")
+
+    @staticmethod
+    def _check_revision(lobby: Lobby, expected_revision: Optional[int]) -> None:
+        if expected_revision is not None and expected_revision != lobby.revision:
+            raise LobbyError("This view is out of date. Wait for the table to refresh.")
 
     def _new_code(self) -> str:
         while True:

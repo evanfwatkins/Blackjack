@@ -82,13 +82,21 @@ class DashSmokeTests(unittest.TestCase):
             {"id": output.component_id, "property": output.component_property}
             for output in callback["output"]
         ]
+        states = [
+            {
+                "id": item["id"],
+                "property": item["property"],
+                "value": {"display": "none"},
+            }
+            for item in callback["state"]
+        ]
         response = self.client.post(
             "/_dash-update-component",
             json={
                 "output": callback_key,
                 "outputs": outputs,
                 "inputs": inputs,
-                "state": [],
+                "state": states,
                 "changedPropIds": [changed_property],
             },
         )
