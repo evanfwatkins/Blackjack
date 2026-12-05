@@ -1,7 +1,13 @@
 import unittest
 
-from app import _table, app
+from app import (
+    _is_remove_player_click,
+    _table,
+    app,
+    lobby_manager,
+)
 from blackjack import new_game_state
+from lobbies import LobbyError
 
 
 class DashSmokeTests(unittest.TestCase):
@@ -54,11 +60,263 @@ class DashSmokeTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response.get_json()["response"]
 
+    def trigger_navigation(self, changed_property: str) -> dict:
+        callback_key, callback = next(
+            (key, value)
+            for key, value in app.callback_map.items()
+            if any(
+                output.component_id == "start-screen"
+                for output in value["output"]
+            )
+        )
+        changed_id = changed_property.rsplit(".", 1)[0]
+        inputs = [
+            {
+                "id": item["id"],
+                "property": item["property"],
+                "value": 1 if item["id"] == changed_id else 0,
+            }
+            for item in callback["inputs"]
+        ]
+        outputs = [
+            {"id": output.component_id, "property": output.component_property}
+            for output in callback["output"]
+        ]
+        response = self.client.post(
+            "/_dash-update-component",
+            json={
+                "output": callback_key,
+                "outputs": outputs,
+                "inputs": inputs,
+                "state": [],
+                "changedPropIds": [changed_property],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        return response.get_json()["response"]
+
+    def trigger_lobby_action(
+        self,
+        client,
+        changed_property: str,
+        state_values: dict,
+    ) -> dict:
+        callback_key, callback = next(
+            (key, value)
+            for key, value in app.callback_map.items()
+            if any(
+                output.component_id == "lobby-session"
+                for output in value["output"]
+            )
+        )
+        changed_id = changed_property.rsplit(".", 1)[0]
+        inputs = [
+            {
+                "id": item["id"],
+                "property": item["property"],
+                "value": (
+                    []
+                    if "ALL" in str(item["id"])
+                    else 1 if item["id"] == changed_id else 0
+                ),
+            }
+            for item in callback["inputs"]
+        ]
+        states = [
+            {
+                "id": item["id"],
+                "property": item["property"],
+                "value": state_values.get(item["id"]),
+            }
+            for item in callback["state"]
+        ]
+        outputs = [
+            {"id": output.component_id, "property": output.component_property}
+            for output in callback["output"]
+        ]
+        response = client.post(
+            "/_dash-update-component",
+            json={
+                "output": callback_key,
+                "outputs": outputs,
+                "inputs": inputs,
+                "state": states,
+                "changedPropIds": [changed_property],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        return response.get_json()["response"]
+
+    def trigger_lobby_refresh(
+        self,
+        client,
+        session: dict,
+        previous_revision: dict = None,
+    ) -> dict:
+        callback_key, callback = next(
+            (key, value)
+            for key, value in app.callback_map.items()
+            if any(
+                output.component_id == "lobby-code-display"
+                for output in value["output"]
+            )
+        )
+        inputs = [
+            {
+                "id": item["id"],
+                "property": item["property"],
+                "value": 1 if item["id"] == "lobby-refresh" else session,
+            }
+            for item in callback["inputs"]
+        ]
+        outputs = [
+            {"id": output.component_id, "property": output.component_property}
+            for output in callback["output"]
+        ]
+        states = [
+            {
+                "id": item["id"],
+                "property": item["property"],
+                "value": previous_revision,
+            }
+            for item in callback["state"]
+        ]
+        response = client.post(
+            "/_dash-update-component",
+            json={
+                "output": callback_key,
+                "outputs": outputs,
+                "inputs": inputs,
+                "state": states,
+                "changedPropIds": ["lobby-refresh.n_intervals"],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        return response.get_json()["response"]
+
     def test_dash_routes_are_available(self) -> None:
         for path in ("/", "/_dash-layout", "/_dash-dependencies"):
             with self.subTest(path=path):
                 response = self.client.get(path)
                 self.assertEqual(response.status_code, 200)
+
+    def test_start_screen_shows_solo_host_and_join_options(self) -> None:
+        layout = self.client.get("/_dash-layout").get_json()
+        components = {}
+
+        def collect_components(node):
+            if isinstance(node, dict):
+                props = node.get("props", {})
+                if isinstance(props.get("id"), str):
+                    components[props["id"]] = props
+                for value in node.values():
+                    collect_components(value)
+            elif isinstance(node, list):
+                for value in node:
+                    collect_components(value)
+
+        collect_components(layout)
+
+        self.assertIn("solo-play-button", components)
+        self.assertIn("host-lobby-button", components)
+        self.assertIn("join-lobby-button", components)
+        self.assertEqual(components["game-screen"]["style"]["display"], "none")
+        self.assertFalse(components["create-lobby-button"].get("disabled", False))
+        self.assertFalse(components["join-lobby-submit"].get("disabled", False))
+
+    def test_start_screen_navigation_opens_solo_or_lobby_setup(self) -> None:
+        solo = self.trigger_navigation("solo-play-button.n_clicks")
+        self.assertEqual(solo["start-screen"]["style"]["display"], "none")
+        self.assertEqual(solo["game-screen"]["style"]["display"], "block")
+
+        host = self.trigger_navigation("host-lobby-button.n_clicks")
+        self.assertEqual(host["game-screen"]["style"]["display"], "none")
+        self.assertEqual(
+            host["host-lobby-panel"]["style"]["display"], "block"
+        )
+        self.assertEqual(host["join-lobby-panel"]["style"]["display"], "none")
+
+        join = self.trigger_navigation("join-lobby-button.n_clicks")
+        self.assertEqual(join["game-screen"]["style"]["display"], "none")
+        self.assertEqual(join["host-lobby-panel"]["style"]["display"], "none")
+        self.assertEqual(
+            join["join-lobby-panel"]["style"]["display"], "block"
+        )
+
+    def test_create_and_join_show_the_same_waiting_room(self) -> None:
+        host_result = self.trigger_lobby_action(
+            self.client,
+            "create-lobby-button.n_clicks",
+            {"host-player-name": "Alice", "lobby-session": {}},
+        )
+        host_session = host_result["lobby-session"]["data"]
+
+        def cleanup_lobby() -> None:
+            try:
+                lobby_manager.leave_lobby(
+                    host_session["code"], host_session["player_token"]
+                )
+            except LobbyError:
+                pass
+
+        self.addCleanup(
+            cleanup_lobby
+        )
+
+        guest_client = app.server.test_client()
+        guest_result = self.trigger_lobby_action(
+            guest_client,
+            "join-lobby-submit.n_clicks",
+            {
+                "join-player-name": "Bob",
+                "lobby-code-input": host_session["code"],
+                "lobby-session": {},
+            },
+        )
+        guest_session = guest_result["lobby-session"]["data"]
+
+        host_view = self.trigger_lobby_refresh(self.client, host_session)
+        guest_view = self.trigger_lobby_refresh(guest_client, guest_session)
+        stable_host_view = self.trigger_lobby_refresh(
+            self.client,
+            host_session,
+            host_view["lobby-view-revision"]["data"],
+        )
+
+        self.assertEqual(
+            host_view["lobby-code-display"]["children"], host_session["code"]
+        )
+        self.assertEqual(
+            guest_view["lobby-role-text"]["children"], "You joined this lobby"
+        )
+        self.assertEqual(
+            host_view["host-lobby-controls"]["style"]["display"], "block"
+        )
+        self.assertEqual(
+            guest_view["host-lobby-controls"]["style"]["display"], "none"
+        )
+        self.assertEqual(len(host_view["lobby-players"]["children"]), 2)
+        self.assertNotIn("lobby-players", stable_host_view)
+
+        guest_leave = self.trigger_lobby_action(
+            guest_client,
+            "leave-lobby-button.n_clicks",
+            {"lobby-session": guest_session},
+        )
+        self.assertEqual(guest_leave["lobby-session"]["data"], {})
+
+        host_end = self.trigger_lobby_action(
+            self.client,
+            "end-lobby-button.n_clicks",
+            {"lobby-session": host_session},
+        )
+        self.assertEqual(host_end["lobby-session"]["data"], {})
+
+    def test_remove_player_requires_a_positive_click_count(self) -> None:
+        action = {"type": "remove-player", "player_id": "guest-id"}
+
+        self.assertFalse(_is_remove_player_click(action, 0))
+        self.assertTrue(_is_remove_player_click(action, 1))
 
     def test_blackjack_summary_appears_below_title_in_larger_type(self) -> None:
         summary = (

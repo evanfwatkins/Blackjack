@@ -28,11 +28,7 @@ python -m unittest discover -s tests
 After pushing your local changes to the GitHub branch used by your PythonAnywhere app, run these commands in the **PythonAnywhere Bash console** (not Windows PowerShell):
 
 ```bash
-cd ~/Blackjack
-workon codeblackjack
-git pull
-python -m pip install -r requirements.txt
-python -m unittest discover -s tests
+w
 ```
 
 Then open the **Web** tab in PythonAnywhere and click **Reload** for the app. Make sure the web app's virtualenv path is set to the same `codeblackjack` environment; otherwise packages installed above may not be available to the WSGI app.

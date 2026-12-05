@@ -2,7 +2,7 @@
 
 from typing import Dict, List, Optional
 
-from dash import ALL, Dash, Input, Output, State, ctx, dcc, html
+from dash import ALL, Dash, Input, Output, State, ctx, dcc, html, no_update
 
 from blackjack import (
     FUNDING_AMOUNTS,
@@ -29,6 +29,7 @@ from blackjack import (
     stand,
     start_round,
 )
+from lobbies import MAX_PLAYERS, LobbyError, LobbyManager
 
 app = Dash(__name__, title="</CodeBlackJack>")
 server = app.server
@@ -51,6 +52,7 @@ BALANCE_FLASH_STAGGER_MS = 650
 CARD_EXIT_DELAY_MS = BALANCE_FLASH_DURATION_MS - 600
 CARD_EXIT_DURATION_MS = 900
 initial_game_state = new_game_state()
+lobby_manager = LobbyManager()
 
 
 def _card_face(
@@ -452,6 +454,202 @@ app.layout = html.Div(
             id="game-state",
             data=initial_game_state,
         ),
+        dcc.Store(id="lobby-session", storage_type="session", data={}),
+        dcc.Store(id="lobby-view-revision", data=None),
+        dcc.Interval(
+            id="lobby-refresh",
+            interval=5000,
+            n_intervals=0,
+            disabled=True,
+        ),
+        html.Section(
+            [
+                html.Div(
+                    [
+                        html.Div("BLACKJACK / TABLE 01", className="start-kicker"),
+                        html.H1("</CodeBlackJack>", className="start-title"),
+                        html.P(
+                            "Choose how you want to take a seat.",
+                            className="start-description",
+                        ),
+                        html.Div(
+                            [
+                                html.Button(
+                                    [
+                                        html.Span("SOLO / PRACTICE", className="mode-kicker"),
+                                        html.Strong("Solo Play", className="mode-title"),
+                                        html.Span(
+                                            "Play a hand against the dealer on this device.",
+                                            className="mode-description",
+                                        ),
+                                    ],
+                                    id="solo-play-button",
+                                    n_clicks=0,
+                                    className="mode-tile mode-tile-solo",
+                                ),
+                                html.Button(
+                                    [
+                                        html.Span("CREATE A TABLE", className="mode-kicker"),
+                                        html.Strong("Host Lobby", className="mode-title"),
+                                        html.Span(
+                                            "Set up a shared table for up to four players.",
+                                            className="mode-description",
+                                        ),
+                                    ],
+                                    id="host-lobby-button",
+                                    n_clicks=0,
+                                    className="mode-tile",
+                                ),
+                                html.Button(
+                                    [
+                                        html.Span("JOIN A TABLE", className="mode-kicker"),
+                                        html.Strong("Join by Code", className="mode-title"),
+                                        html.Span(
+                                            "Enter a room code to join a hosted game.",
+                                            className="mode-description",
+                                        ),
+                                    ],
+                                    id="join-lobby-button",
+                                    n_clicks=0,
+                                    className="mode-tile",
+                                ),
+                            ],
+                            className="mode-grid",
+                        ),
+                        html.Section(
+                            [
+                                html.Div("HOST A LOBBY", className="start-kicker"),
+                                html.H2("Name your seat", className="lobby-panel-title"),
+                                dcc.Input(
+                                    id="host-player-name",
+                                    type="text",
+                                    value="",
+                                    maxLength=15,
+                                    placeholder="Player name",
+                                    className="lobby-input",
+                                ),
+                                html.Button(
+                                    "Create lobby",
+                                    id="create-lobby-button",
+                                    n_clicks=0,
+                                    className="deal-button",
+                                ),
+                                html.P(
+                                    "Temporary lobbies are held in memory and disappear if the app restarts.",
+                                    className="lobby-status",
+                                ),
+                                html.Button(
+                                    "Back to modes",
+                                    id="host-back-button",
+                                    n_clicks=0,
+                                    className="secondary-button",
+                                ),
+                            ],
+                            id="host-lobby-panel",
+                            className="lobby-panel",
+                            style={"display": "none"},
+                        ),
+                        html.Section(
+                            [
+                                html.Div("JOIN A LOBBY", className="start-kicker"),
+                                html.H2("Enter the room code", className="lobby-panel-title"),
+                                dcc.Input(
+                                    id="join-player-name",
+                                    type="text",
+                                    value="",
+                                    maxLength=15,
+                                    placeholder="Player name",
+                                    className="lobby-input",
+                                ),
+                                dcc.Input(
+                                    id="lobby-code-input",
+                                    type="text",
+                                    value="",
+                                    maxLength=6,
+                                    placeholder="Room code",
+                                    className="lobby-input lobby-code-input",
+                                ),
+                                html.Button(
+                                    "Join lobby",
+                                    id="join-lobby-submit",
+                                    n_clicks=0,
+                                    className="deal-button",
+                                ),
+                                html.P(
+                                    "Temporary lobbies are held in memory and disappear if the app restarts.",
+                                    className="lobby-status",
+                                ),
+                                html.Button(
+                                    "Back to modes",
+                                    id="join-back-button",
+                                    n_clicks=0,
+                                    className="secondary-button",
+                                ),
+                            ],
+                            id="join-lobby-panel",
+                            className="lobby-panel",
+                            style={"display": "none"},
+                        ),
+                    ],
+                    className="start-content",
+                )
+            ],
+            id="start-screen",
+            className="start-shell",
+        ),
+        html.Div(
+            id="lobby-action-feedback",
+            role="status",
+            className="lobby-toast",
+            style={"display": "none"},
+        ),
+        html.Section(
+            [
+                html.Div(
+                    [
+                        html.Div("HOSTED TABLE", className="start-kicker"),
+                        html.H1("Lobby", id="lobby-code-display", className="start-title"),
+                        html.P(
+                            id="lobby-role-text",
+                            className="start-description",
+                        ),
+                        html.Div(
+                            [
+                                html.Div("PLAYERS", className="start-kicker"),
+                                html.Div(id="lobby-players", className="lobby-player-list"),
+                                html.P(
+                                    id="lobby-status-text",
+                                    className="lobby-status",
+                                ),
+                            ],
+                            className="lobby-panel",
+                        ),
+                        html.Button(
+                            "Leave lobby",
+                            id="leave-lobby-button",
+                            n_clicks=0,
+                            className="secondary-button",
+                        ),
+                        html.Div(
+                            html.Button(
+                                "End lobby",
+                                id="end-lobby-button",
+                                n_clicks=0,
+                                className="deal-button",
+                            ),
+                            id="host-lobby-controls",
+                            style={"display": "none", "marginTop": "10px"},
+                        ),
+                    ],
+                    className="lobby-content",
+                )
+            ],
+            id="lobby-screen",
+            className="start-shell",
+            style={"display": "none"},
+        ),
+        html.Div(
+            [
         html.Div(
             [
                 html.Div(
@@ -724,6 +922,12 @@ app.layout = html.Div(
                             ],
                             style={"fontSize": "12px"},
                         ),
+                        html.Button(
+                            "Change mode",
+                            id="back-to-modes-button",
+                            n_clicks=0,
+                            className="secondary-button mode-back-button",
+                        ),
                     ],
                     className="game-heading",
                 ),
@@ -960,6 +1164,10 @@ app.layout = html.Div(
                 "padding": "1px 18px 24px",
             },
         ),
+            ],
+            id="game-screen",
+            style={"display": "none"},
+        ),
     ],
     style={
         "minHeight": "100vh",
@@ -1057,7 +1265,41 @@ app.index_string = """<!DOCTYPE html>
       .result-win { color: #58d68d; font-weight: 700; }
       .result-loss { color: #ff6b70; font-weight: 700; }
       .result-push { color: #d9bd78; font-weight: 700; }
+            .start-shell { min-height: 100vh; display: grid; align-items: center; padding: 48px 24px; background: radial-gradient(ellipse at 50% 12%, #173c31 0%, #0b1712 48%, #080d0c 78%); }
+            .start-content { width: min(100%, 900px); margin: 0 auto; }
+            .start-kicker { color: #d9bd78; font-size: 11px; font-weight: 700; letter-spacing: 1.8px; }
+            .start-title { margin: 12px 0 8px; color: #f2f5ef; font-family: Georgia, 'Times New Roman', serif; font-size: 48px; font-weight: 600; }
+            .start-description { margin: 0 0 26px; color: #b6c2b9; font-size: 16px; }
+            .mode-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+            .mode-tile { min-width: 0; min-height: 174px; display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 12px; padding: 20px; border: 1px solid #ffffff24; border-top: 3px solid #d9bd78; border-radius: 8px; background: #111a17; color: #f2f5ef; text-align: left; animation: start-reveal .55s cubic-bezier(.16, 1, .3, 1) both; }
+            .mode-tile:nth-child(2) { border-top-color: #49a878; animation-delay: 80ms; }
+            .mode-tile:nth-child(3) { border-top-color: #d9775e; animation-delay: 160ms; }
+            .mode-kicker { color: #94a39b; font-size: 10px; font-weight: 700; letter-spacing: 1.3px; }
+            .mode-title { font-size: 20px; }
+            .mode-description { color: #b6c2b9; font-size: 13px; font-weight: 400; line-height: 1.5; }
+            .lobby-panel { max-width: 560px; margin-top: 18px; padding: 22px; border: 1px solid #ffffff24; border-radius: 8px; background: #111a17; }
+            .lobby-panel-title { margin: 8px 0 16px; font-size: 20px; }
+            .lobby-input { width: 100%; min-height: 44px; margin-bottom: 10px; padding: 10px 12px; border: 1px solid #ffffff30; border-radius: 6px; background: #080d0c; color: #f2f5ef; font: inherit; }
+            .lobby-input:focus { outline: 2px solid #d9bd78; outline-offset: 1px; }
+            .lobby-code-input { text-transform: uppercase; }
+            .lobby-status { margin: 12px 0; color: #b6c2b9; font-size: 13px; line-height: 1.5; }
+            .lobby-content { width: min(100%, 620px); margin: 0 auto; }
+            .lobby-player-list { display: grid; gap: 8px; margin-top: 12px; }
+            .lobby-player { min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 12px; border: 1px solid #ffffff20; border-radius: 6px; background: #080d0c; }
+            .lobby-player-name { min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+            .lobby-player-role { margin-left: 8px; color: #94a39b; font-size: 11px; font-weight: 700; }
+            .lobby-player .secondary-button { min-width: 0; padding: 7px 10px; font-size: 12px; }
+            .lobby-toast { position: fixed; z-index: 30; right: 18px; bottom: 20px; max-width: min(420px, calc(100vw - 36px)); padding: 12px 16px; border: 1px solid #d9bd7880; border-radius: 6px; background: #111a17; color: #f2f5ef; box-shadow: 0 8px 24px #0008; font-size: 13px; }
+            .mode-back-button { margin-top: 2px; }
       .game-heading { text-align: center; margin: 20px 0 16px; }
+            @keyframes start-reveal { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+            @media (max-width: 700px) {
+                .start-shell { align-items: start; padding: 38px 18px; }
+                .start-title { font-size: 38px; }
+                .mode-grid { grid-template-columns: minmax(0, 1fr); }
+                .mode-tile { min-height: 128px; }
+                .lobby-player { align-items: flex-start; }
+            }
       @media (min-width: 761px) and (max-height: 960px) {
         .game-heading { margin: 14px 0 10px; }
         .table-felt { min-height: 0 !important; padding: 12px 32px !important; }
@@ -1170,7 +1412,7 @@ app.index_string = """<!DOCTYPE html>
         .bottom-panels { grid-template-columns: minmax(0, 1fr); gap: 14px; }
       }
       @media (prefers-reduced-motion: reduce) {
-        .deal-flip, .deal-flip .card-inner, .reveal-flip, .reveal-flip .card-inner, .balance-flash-value, .card-sweep, .score-reveal, .question-modal-card { animation-duration: 1ms !important; animation-delay: 0ms !important; }
+                .deal-flip, .deal-flip .card-inner, .reveal-flip, .reveal-flip .card-inner, .balance-flash-value, .card-sweep, .score-reveal, .question-modal-card, .mode-tile { animation-duration: 1ms !important; animation-delay: 0ms !important; }
       }
     </style>
   </head>
@@ -1183,6 +1425,237 @@ app.index_string = """<!DOCTYPE html>
     </footer>
   </body>
 </html>"""
+
+
+@app.callback(
+    Output("start-screen", "style"),
+    Output("game-screen", "style"),
+    Output("host-lobby-panel", "style"),
+    Output("join-lobby-panel", "style"),
+    Output("lobby-screen", "style"),
+    Output("lobby-refresh", "disabled"),
+    Input("solo-play-button", "n_clicks"),
+    Input("host-lobby-button", "n_clicks"),
+    Input("join-lobby-button", "n_clicks"),
+    Input("host-back-button", "n_clicks"),
+    Input("join-back-button", "n_clicks"),
+    Input("back-to-modes-button", "n_clicks"),
+    Input("lobby-session", "data"),
+)
+def navigate_application(
+    solo_clicks: int,
+    host_clicks: int,
+    join_clicks: int,
+    host_back_clicks: int,
+    join_back_clicks: int,
+    game_back_clicks: int,
+    lobby_session: Optional[dict],
+) -> tuple:
+    action = ctx.triggered_id
+    if action in (None, "lobby-session"):
+        if lobby_session and lobby_session.get("code"):
+            return (
+                {"display": "none"},
+                {"display": "none"},
+                {"display": "none"},
+                {"display": "none"},
+                {"display": "block"},
+                False,
+            )
+        return (
+            {"display": "grid"},
+            {"display": "none"},
+            {"display": "none"},
+            {"display": "none"},
+            {"display": "none"},
+            True,
+        )
+    if action == "solo-play-button":
+        return (
+            {"display": "none"},
+            {"display": "block"},
+            {"display": "none"},
+            {"display": "none"},
+            {"display": "none"},
+            True,
+        )
+    if action == "host-lobby-button":
+        return (
+            {"display": "grid"},
+            {"display": "none"},
+            {"display": "block"},
+            {"display": "none"},
+            {"display": "none"},
+            True,
+        )
+    if action == "join-lobby-button":
+        return (
+            {"display": "grid"},
+            {"display": "none"},
+            {"display": "none"},
+            {"display": "block"},
+            {"display": "none"},
+            True,
+        )
+    return (
+        {"display": "grid"},
+        {"display": "none"},
+        {"display": "none"},
+        {"display": "none"},
+        {"display": "none"},
+        True,
+    )
+
+
+def _is_remove_player_click(action: object, click_count: object) -> bool:
+    return (
+        isinstance(action, dict)
+        and action.get("type") == "remove-player"
+        and isinstance(click_count, int)
+        and click_count > 0
+    )
+
+
+@app.callback(
+    Output("lobby-session", "data"),
+    Output("lobby-action-feedback", "children"),
+    Output("lobby-action-feedback", "style"),
+    Input("create-lobby-button", "n_clicks"),
+    Input("join-lobby-submit", "n_clicks"),
+    Input("leave-lobby-button", "n_clicks"),
+    Input("end-lobby-button", "n_clicks"),
+    Input({"type": "remove-player", "player_id": ALL}, "n_clicks"),
+    State("host-player-name", "value"),
+    State("join-player-name", "value"),
+    State("lobby-code-input", "value"),
+    State("lobby-session", "data"),
+    prevent_initial_call=True,
+)
+def manage_lobby_actions(
+    create_clicks: int,
+    join_clicks: int,
+    leave_clicks: int,
+    end_clicks: int,
+    remove_clicks: list,
+    host_name: Optional[str],
+    join_name: Optional[str],
+    room_code: Optional[str],
+    session: Optional[dict],
+) -> tuple:
+    session = session if isinstance(session, dict) else {}
+    action = ctx.triggered_id
+    try:
+        if action == "create-lobby-button":
+            session = lobby_manager.create_lobby(host_name or "")
+        elif action == "join-lobby-submit":
+            session = lobby_manager.join_lobby(room_code or "", join_name or "")
+        elif action == "leave-lobby-button":
+            try:
+                lobby_manager.leave_lobby(session["code"], session["player_token"])
+            except LobbyError:
+                pass
+            return {}, "", {"display": "none"}
+        elif action == "end-lobby-button":
+            lobby_manager.end_lobby(session["code"], session["player_token"])
+            return {}, "", {"display": "none"}
+        elif _is_remove_player_click(
+            action,
+            ctx.triggered[0].get("value") if ctx.triggered else 0,
+        ):
+            lobby_manager.remove_player(
+                session["code"],
+                session["player_token"],
+                action["player_id"],
+            )
+            return session, "Player removed.", {"display": "block"}
+        return session, "", {"display": "none"}
+    except (LobbyError, KeyError) as error:
+        return session, str(error), {"display": "block"}
+
+
+@app.callback(
+    Output("lobby-code-display", "children"),
+    Output("lobby-role-text", "children"),
+    Output("lobby-status-text", "children"),
+    Output("lobby-players", "children"),
+    Output("host-lobby-controls", "style"),
+    Output("lobby-view-revision", "data"),
+    Input("lobby-refresh", "n_intervals"),
+    Input("lobby-session", "data"),
+    State("lobby-view-revision", "data"),
+)
+def refresh_lobby_view(
+    intervals: int,
+    session: Optional[dict],
+    previous_revision: Optional[dict],
+) -> tuple:
+    if not isinstance(session, dict) or not session.get("code"):
+        return (
+            "LOBBY",
+            "",
+            "No active lobby.",
+            [],
+            {"display": "none"},
+            None,
+        )
+    try:
+        lobby = lobby_manager.get_lobby(
+            session["code"], session["player_token"]
+        )
+    except (LobbyError, KeyError) as error:
+        return (
+            session.get("code", "LOBBY"),
+            "",
+            "This lobby is unavailable: {}".format(error),
+            [],
+            {"display": "none"},
+            None,
+        )
+
+    players = []
+    for player in lobby["players"]:
+        role = "HOST" if player["is_host"] else "PLAYER"
+        row_children = [
+            html.Span(
+                [
+                    html.Span(player["name"], className="lobby-player-name"),
+                    html.Span(role, className="lobby-player-role"),
+                ]
+            )
+        ]
+        if lobby["is_host"] and not player["is_host"]:
+            row_children.append(
+                html.Button(
+                    "Remove",
+                    id={"type": "remove-player", "player_id": player["player_id"]},
+                    n_clicks=0,
+                    className="secondary-button",
+                )
+            )
+        players.append(html.Div(row_children, className="lobby-player"))
+
+    player_count = len(lobby["players"])
+    role_text = (
+        "You are hosting. Ending the lobby removes all players."
+        if lobby["is_host"]
+        else "You joined this lobby"
+    )
+    status_text = (
+        "Share this six-character code. Players: {}/{}. The lobby expires 20 minutes after creation."
+    ).format(player_count, MAX_PLAYERS)
+    host_controls_style = {"display": "block"} if lobby["is_host"] else {"display": "none"}
+    current_revision = {"code": lobby["code"], "revision": lobby["revision"]}
+    players_output = (
+        no_update if current_revision == previous_revision else players
+    )
+    return (
+        lobby["code"],
+        role_text,
+        status_text,
+        players_output,
+        host_controls_style,
+        current_revision,
+    )
 
 
 @app.callback(
