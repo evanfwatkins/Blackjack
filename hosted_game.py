@@ -3,12 +3,31 @@
 import time
 from typing import Callable, Dict, List, Optional
 
-from blackjack import hand_total, new_shoe
+from blackjack import (
+    CHIP_DENOMINATIONS_CENTS,
+    WAGER_STEP_CENTS,
+    can_add_bet_chip_cents,
+    hand_total,
+    is_valid_wager_cents,
+    max_valid_wager_cents,
+    new_shoe,
+)
 
 
 STARTING_BALANCE_CENTS = 100_000
-BET_DENOMINATIONS_CENTS = (500, 1_000, 2_500, 5_000, 10_000)
+MAX_DONATION_CENTS = 500
+BET_DENOMINATIONS_CENTS = CHIP_DENOMINATIONS_CENTS
 TURN_TIMEOUT_SECONDS = 30
+CARD_FLIP_DURATION_MS = 1000
+CARD_DEAL_PAUSE_MS = 250
+CARD_DEAL_INTERVAL_MS = CARD_FLIP_DURATION_MS + CARD_DEAL_PAUSE_MS
+
+
+def initial_deal_animation_duration_ms(active_player_count: int) -> int:
+    if active_player_count <= 0:
+        return 0
+    last_card_delay_ms = (2 * active_player_count + 1) * CARD_DEAL_INTERVAL_MS
+    return last_card_delay_ms + CARD_FLIP_DURATION_MS
 
 
 class HostedGameError(ValueError):
@@ -26,6 +45,7 @@ class HostedRound:
         self._clock = clock or time.monotonic
         self.phase = "betting"
         self.revision = 1
+        self.round_number = 1
         self.shoe: List[dict] = new_shoe()
         self.dealer: List[dict] = []
         self.players: Dict[str, dict] = {
@@ -35,6 +55,7 @@ class HostedRound:
                 "is_host": bool(player.get("is_host")),
                 "balance_cents": STARTING_BALANCE_CENTS,
                 "bet_cents": 0,
+                "bet_chips": {},
                 "status": "betting",
                 "hands": [],
                 "hand_bets_cents": [],
@@ -68,6 +89,7 @@ class HostedRound:
                 "name": player["name"],
                 "balance_cents": STARTING_BALANCE_CENTS,
                 "bet_cents": 0,
+                "bet_chips": {},
                 "status": "betting",
                 "hands": [],
                 "hand_bets_cents": [],
@@ -158,7 +180,9 @@ class HostedRound:
         if self._dealer_has_blackjack() or self.current_player_id is None:
             self._finish_round()
         else:
-            self._start_turn_timer()
+            self._start_turn_timer(
+                initial_deal_animation_duration_ms(len(active_players)) / 1000
+            )
         self.revision += 1
 
     def next_round(self, host_player_id: str) -> None:
@@ -168,6 +192,7 @@ class HostedRound:
         if host is None or not host.get("is_host"):
             raise HostedGameError("Only the host can start the next round.")
         self.phase = "betting"
+        self.round_number += 1
         self.dealer = []
         self.turn_order = []
         self.turn_index = 0
@@ -176,6 +201,7 @@ class HostedRound:
             player.update(
                 {
                     "bet_cents": 0,
+                    "bet_chips": {},
                     "status": "betting",
                     "hands": [],
                     "hand_bets_cents": [],
@@ -187,6 +213,40 @@ class HostedRound:
             )
         self.message = "Choose a bet or sit out. The host deals when everyone is ready."
         self.revision += 1
+
+    def donate_to_player(self, sender_id: str, recipient_id: str) -> int:
+        if self.phase != "betting":
+            raise HostedGameError("Donations are only available between hands.")
+        if not isinstance(sender_id, str) or not isinstance(recipient_id, str):
+            raise HostedGameError("That player is no longer in this game.")
+        sender = self.players.get(sender_id)
+        recipient = self.players.get(recipient_id)
+        if sender is None or recipient is None:
+            raise HostedGameError("That player is no longer in this game.")
+        if sender_id == recipient_id:
+            raise HostedGameError("You cannot donate to yourself.")
+        if recipient["balance_cents"] >= WAGER_STEP_CENTS:
+            raise HostedGameError("That player can afford the minimum bet.")
+
+        shortfall_cents = WAGER_STEP_CENTS - recipient["balance_cents"]
+        whole_dollar_shortfall = ((shortfall_cents + 99) // 100) * 100
+        donation_cents = min(MAX_DONATION_CENTS, whole_dollar_shortfall)
+        if sender["balance_cents"] < donation_cents:
+            raise HostedGameError("Your balance cannot cover this donation.")
+        if sender["balance_cents"] - donation_cents < sender["bet_cents"]:
+            raise HostedGameError(
+                "Your balance must still cover your current bet after donating."
+            )
+
+        sender["balance_cents"] -= donation_cents
+        recipient["balance_cents"] += donation_cents
+        self.message = "{} sent ${} to {}.".format(
+            sender["name"],
+            donation_cents // 100,
+            recipient["name"],
+        )
+        self.revision += 1
+        return donation_cents
 
     def view_for(self, player_id: str) -> dict:
         self._check_timeout()
@@ -202,8 +262,10 @@ class HostedRound:
                     "name": player["name"],
                     "balance_cents": player["balance_cents"],
                     "bet_cents": player["bet_cents"],
+                    "bet_chips": dict(player["bet_chips"]),
                     "status": player["status"],
                     "hands": player["hands"],
+                    "hand_bets_cents": player["hand_bets_cents"],
                     "hand_statuses": player["hand_statuses"],
                     "hand_outcomes": player["hand_outcomes"],
                     "active_hand_index": player["active_hand_index"],
@@ -213,6 +275,7 @@ class HostedRound:
         return {
             "phase": self.phase,
             "revision": self.revision,
+            "round_number": self.round_number,
             "dealer": self.dealer[:1] if hide_hole_card else self.dealer,
             "dealer_hidden": hide_hole_card and len(self.dealer) > 1,
             "dealer_total": hand_total(self.dealer[:1] if hide_hole_card else self.dealer),
@@ -248,19 +311,53 @@ class HostedRound:
             raise HostedGameError("You have sat out this round.")
         if player["status"] == "ready":
             raise HostedGameError("Your bet is locked in for this round.")
-        if action == "bet":
+        if action == "clear-bet":
+            player["bet_cents"] = 0
+            player["bet_chips"] = {}
+            self.message = "{} cleared their bet.".format(player["name"])
+        elif action == "all-in":
+            wager_cents = max_valid_wager_cents(player["balance_cents"])
+            if wager_cents <= 0:
+                raise HostedGameError(
+                    "Your balance cannot cover a valid $10 wager."
+                )
+            player["bet_cents"] = wager_cents
+            player["bet_chips"] = {
+                str(wager_cents): 1,
+            }
+            self.message = (
+                "{} went all in.".format(player["name"])
+                if wager_cents == player["balance_cents"]
+                else "{} set the max valid bet.".format(player["name"])
+            )
+        elif action == "bet":
             if amount_cents not in BET_DENOMINATIONS_CENTS:
                 raise HostedGameError("That chip value is not available.")
             if player["bet_cents"] + amount_cents > player["balance_cents"]:
                 raise HostedGameError("That bet exceeds your balance.")
+            if not can_add_bet_chip_cents(
+                player["bet_cents"],
+                player["balance_cents"],
+                amount_cents,
+            ):
+                raise HostedGameError(
+                    "That chip would leave too little balance to complete a $10 bet."
+                )
             player["bet_cents"] += amount_cents
+            denomination = str(amount_cents)
+            player["bet_chips"][denomination] = (
+                player["bet_chips"].get(denomination, 0) + 1
+            )
             self.message = "{} is choosing bets.".format(player["name"])
         elif action == "ready":
             if player["bet_cents"] <= 0:
                 raise HostedGameError("Choose a bet before confirming ready.")
+            if not is_valid_wager_cents(player["bet_cents"]):
+                raise HostedGameError("Bets must be in $10 increments.")
             player["status"] = "ready"
         elif action == "sit-out":
             player["bet_cents"] = 0
+            player["bet_chips"] = {}
             player["status"] = "sitting_out"
         else:
             raise HostedGameError("That betting action is not available.")
@@ -311,6 +408,9 @@ class HostedRound:
 
         first_card, second_card = hands[0]
         player["balance_cents"] -= wager
+        player["bet_cents"] += wager
+        for denomination, count in list(player["bet_chips"].items()):
+            player["bet_chips"][denomination] = count * 2
         player["hands"] = [[first_card, self._draw()], [second_card, self._draw()]]
         player["hand_bets_cents"] = [wager, wager]
         player["hand_statuses"] = ["playing", "playing"]
@@ -435,8 +535,8 @@ class HostedRound:
             self.shoe = new_shoe()
         return self.shoe.pop()
 
-    def _start_turn_timer(self) -> None:
-        self.turn_deadline = self._clock() + TURN_TIMEOUT_SECONDS
+    def _start_turn_timer(self, grace_seconds: float = 0) -> None:
+        self.turn_deadline = self._clock() + TURN_TIMEOUT_SECONDS + grace_seconds
 
     def _check_timeout(self) -> None:
         self.auto_stand_if_due()

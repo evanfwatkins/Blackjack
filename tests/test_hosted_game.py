@@ -1,6 +1,11 @@
 import unittest
 
-from hosted_game import HostedGameError, HostedRound, TURN_TIMEOUT_SECONDS
+from hosted_game import (
+    HostedGameError,
+    HostedRound,
+    TURN_TIMEOUT_SECONDS,
+    initial_deal_animation_duration_ms,
+)
 
 
 def card(rank: str, suit: str = "♠") -> dict:
@@ -21,7 +26,7 @@ class HostedRoundTests(unittest.TestCase):
             clock=self.clock,
         )
 
-    def ready_player(self, player_id: str, amount: int = 500) -> None:
+    def ready_player(self, player_id: str, amount: int = 1_000) -> None:
         self.game.act(player_id, "bet", amount)
         self.game.act(player_id, "ready")
 
@@ -62,8 +67,8 @@ class HostedRoundTests(unittest.TestCase):
 
         self.assertEqual(self.game.phase, "finished")
         self.assertEqual(self.game.dealer, [card("6", "♦"), card("10", "♦"), card("4", "♥")])
-        self.assertEqual(self.game.players[self.host_id]["balance_cents"], 99_500)
-        self.assertEqual(self.game.players[self.guest_id]["balance_cents"], 99_500)
+        self.assertEqual(self.game.players[self.host_id]["balance_cents"], 99_000)
+        self.assertEqual(self.game.players[self.guest_id]["balance_cents"], 99_000)
         self.assertEqual(len(self.game.players[self.host_id]["history"]), 1)
         self.assertEqual(len(self.game.players[self.guest_id]["history"]), 1)
 
@@ -103,6 +108,124 @@ class HostedRoundTests(unittest.TestCase):
         self.assertEqual(self.game.players[self.guest_id]["status"], "sitting_out")
         self.assertEqual(self.game.players[self.guest_id]["hands"], [])
 
+    def test_player_can_go_all_in_during_betting(self) -> None:
+        self.game.act(self.host_id, "all-in")
+        view = self.game.view_for(self.host_id)
+        viewer = next(
+            player for player in view["players"]
+            if player["player_id"] == self.host_id
+        )
+        self.assertEqual(viewer["bet_cents"], 100_000)
+        self.assertEqual(viewer["bet_chips"], {"100000": 1})
+
+    def test_all_in_uses_max_valid_wager_below_odd_balance(self) -> None:
+        self.game.players[self.host_id]["balance_cents"] = 102_500
+
+        self.game.act(self.host_id, "all-in")
+
+        self.assertEqual(self.game.players[self.host_id]["bet_cents"], 102_000)
+        self.assertEqual(
+            self.game.players[self.host_id]["bet_chips"], {"102000": 1}
+        )
+
+    def test_all_in_rejects_balance_below_minimum_wager(self) -> None:
+        self.game.players[self.host_id]["balance_cents"] = 500
+
+        with self.assertRaisesRegex(HostedGameError, "valid \\$10 wager"):
+            self.game.act(self.host_id, "all-in")
+
+    def test_donations_are_capped_and_can_restore_minimum_bet_balance(self) -> None:
+        self.game.players[self.guest_id]["balance_cents"] = 0
+
+        self.assertEqual(
+            self.game.donate_to_player(self.host_id, self.guest_id), 500
+        )
+        self.assertEqual(self.game.players[self.host_id]["balance_cents"], 99_500)
+        self.assertEqual(self.game.players[self.guest_id]["balance_cents"], 500)
+
+        self.assertEqual(
+            self.game.donate_to_player(self.host_id, self.guest_id), 500
+        )
+        self.assertEqual(self.game.players[self.guest_id]["balance_cents"], 1_000)
+        with self.assertRaisesRegex(HostedGameError, "minimum bet"):
+            self.game.donate_to_player(self.host_id, self.guest_id)
+
+    def test_donation_cannot_leave_sender_below_locked_bet(self) -> None:
+        self.game.players[self.host_id]["balance_cents"] = 1_000
+        self.game.players[self.host_id]["bet_cents"] = 1_000
+        self.game.players[self.host_id]["status"] = "ready"
+        self.game.players[self.guest_id]["balance_cents"] = 0
+
+        with self.assertRaisesRegex(HostedGameError, "cover your current bet"):
+            self.game.donate_to_player(self.host_id, self.guest_id)
+
+        self.assertEqual(self.game.players[self.host_id]["balance_cents"], 1_000)
+        self.assertEqual(self.game.players[self.guest_id]["balance_cents"], 0)
+
+    def test_bet_view_tracks_selected_and_submitted_chip_denominations(self) -> None:
+        self.game.act(self.host_id, "bet", 500)
+        self.game.act(self.host_id, "bet", 1_000)
+        self.game.act(self.host_id, "bet", 500)
+
+        pending_view = self.game.view_for(self.host_id)
+        host_view = next(
+            player for player in pending_view["players"]
+            if player["player_id"] == self.host_id
+        )
+        self.assertEqual(host_view["bet_chips"], {"500": 2, "1000": 1})
+
+        self.game.act(self.host_id, "ready")
+        submitted_view = self.game.view_for(self.host_id)
+        submitted_host = next(
+            player for player in submitted_view["players"]
+            if player["player_id"] == self.host_id
+        )
+        self.assertEqual(submitted_host["bet_chips"], {"500": 2, "1000": 1})
+
+    def test_chip_cannot_make_max_bet_unfinishable(self) -> None:
+        player = self.game.players[self.host_id]
+        player["balance_cents"] = 98_500
+        player["bet_cents"] = 98_000
+        player["status"] = "betting"
+
+        with self.assertRaisesRegex(HostedGameError, "too little balance"):
+            self.game.act(self.host_id, "bet", 500)
+
+        self.assertEqual(player["bet_cents"], 98_000)
+
+    def test_ready_rejects_wager_not_in_ten_dollar_increments(self) -> None:
+        self.game.act(self.host_id, "bet", 500)
+
+        with self.assertRaisesRegex(HostedGameError, r"\$10 increments"):
+            self.game.act(self.host_id, "ready")
+
+        self.assertEqual(self.game.players[self.host_id]["status"], "betting")
+
+    def test_player_can_bet_one_thousand_dollars(self) -> None:
+        self.game.act(self.host_id, "bet", 100_000)
+
+        self.assertEqual(
+            self.game.players[self.host_id]["bet_cents"],
+            100_000,
+        )
+
+    def test_player_can_clear_an_unsubmitted_bet(self) -> None:
+        self.game.act(self.host_id, "bet", 1_000)
+        self.game.act(self.host_id, "clear-bet")
+
+        view = self.game.view_for(self.host_id)
+        viewer = next(
+            player for player in view["players"]
+            if player["player_id"] == self.host_id
+        )
+        self.assertEqual(viewer["bet_cents"], 0)
+        self.assertEqual(viewer["bet_chips"], {})
+
+        self.game.act(self.host_id, "bet", 1_000)
+        self.game.act(self.host_id, "ready")
+        with self.assertRaisesRegex(HostedGameError, "locked in"):
+            self.game.act(self.host_id, "clear-bet")
+
     def test_timeout_auto_stands_active_hand(self) -> None:
         self.game = HostedRound(
             [{"player_id": self.host_id, "name": "Host", "is_host": True}],
@@ -121,6 +244,8 @@ class HostedRoundTests(unittest.TestCase):
         )
         self.game.deal(self.host_id)
         self.now += TURN_TIMEOUT_SECONDS
+        self.assertFalse(self.game.auto_stand_if_due())
+        self.now += initial_deal_animation_duration_ms(1) / 1000
         self.assertTrue(self.game.auto_stand_if_due())
         self.assertEqual(self.game.phase, "finished")
         self.assertIn("timed out", self.game.message.lower())
@@ -192,7 +317,9 @@ class HostedRoundTests(unittest.TestCase):
         self.game.deal(self.host_id)
         self.assertEqual(self.game.phase, "finished")
         self.assertEqual(self.game.players[self.host_id]["balance_cents"], 101_500)
-        self.assertFalse(self.game.view_for(self.host_id)["dealer_hidden"])
+        view = self.game.view_for(self.host_id)
+        self.assertFalse(view["dealer_hidden"])
+        self.assertEqual(view["players"][0]["hand_bets_cents"], [1_000])
 
 
 if __name__ == "__main__":

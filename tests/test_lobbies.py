@@ -92,11 +92,65 @@ class LobbyManagerTests(unittest.TestCase):
         self.assertTrue(view["is_host"])
         self.assertEqual(len(view["players"]), 1)
 
+    def test_lobby_chat_is_shared_and_validated(self) -> None:
+        host = self.create_host()
+        guest = self.manager.join_lobby(host["code"], "Guest")
+        self.manager.start_game(host["code"], host["player_token"])
+        self.manager.post_chat(host["code"], host["player_token"], "Hello lobby")
+
+        view = self.manager.get_game_view(host["code"], guest["player_token"])
+        self.assertEqual(view["chat"][0]["name"], "Host")
+        self.assertEqual(view["chat"][0]["message"], "Hello lobby")
+        self.assertEqual(view["chat_revision"], 1)
+
+        with self.assertRaisesRegex(LobbyError, "500 characters"):
+            self.manager.post_chat(
+                host["code"], host["player_token"], "x" * 501
+            )
+
+    def test_bailout_donation_updates_balance_and_shared_chat(self) -> None:
+        host = self.create_host()
+        guest = self.manager.join_lobby(host["code"], "Guest")
+        self.manager.start_game(host["code"], host["player_token"])
+        game = self.manager._lobbies[host["code"]].game
+        game.players[guest["player_id"]]["balance_cents"] = 0
+
+        view = self.manager.get_game_view(host["code"], host["player_token"])
+        amount = self.manager.donate_to_broke_player(
+            host["code"],
+            host["player_token"],
+            guest["player_id"],
+            view["lobby_revision"],
+        )
+        guest_view = self.manager.get_game_view(host["code"], guest["player_token"])
+
+        self.assertEqual(amount, 500)
+        self.assertEqual(
+            guest_view["players"][1]["balance_cents"], 500
+        )
+        self.assertEqual(guest_view["chat"][0]["name"], "Host")
+        self.assertEqual(
+            guest_view["chat"][0]["message"],
+            "sent $5 to poor boy Guest.",
+        )
+        self.assertEqual(guest_view["chat_revision"], 1)
+
     def test_players_can_join_between_rounds_but_not_during_a_hand(self) -> None:
         host = self.create_host()
         self.manager.start_game(host["code"], host["player_token"])
+        game = self.manager._lobbies[host["code"]].game
+        game.shoe = list(
+            reversed(
+                [
+                    {"rank": "10", "suit": "♠"},
+                    {"rank": "6", "suit": "♦"},
+                    {"rank": "7", "suit": "♥"},
+                    {"rank": "10", "suit": "♣"},
+                ]
+            )
+        )
         self.manager.game_action(
-            host["code"], host["player_token"], "bet", amount_cents=500
+            host["code"], host["player_token"], "bet", amount_cents=1_000
         )
         self.manager.game_action(host["code"], host["player_token"], "ready")
         self.manager.deal_round(host["code"], host["player_token"])

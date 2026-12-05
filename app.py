@@ -1,12 +1,18 @@
 """A small, playable blackjack table built with Plotly Dash."""
 
+import logging
+import subprocess
+import time
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from dash import ALL, Dash, Input, Output, State, ctx, dcc, html, no_update
 
 from blackjack import (
     FUNDING_AMOUNTS,
+    WAGER_STEP_CENTS,
     active_player_hand,
+    can_add_bet_chip_cents,
     clear_bet,
     clear_finished_hand,
     close_learning_summary,
@@ -19,19 +25,61 @@ from blackjack import (
     hand_total,
     hand_totals_by_card,
     hit,
+    is_valid_wager_cents,
     load_balance,
+    max_valid_wager_cents,
     new_game_state,
     open_funding_picker,
     place_bet,
+    place_all_in,
     player_hands,
     reveal_round_result,
     split_hand,
     stand,
     start_round,
 )
-from hosted_game import BET_DENOMINATIONS_CENTS
+from hosted_game import (
+    BET_DENOMINATIONS_CENTS,
+    CARD_DEAL_INTERVAL_MS,
+    CARD_DEAL_PAUSE_MS,
+    CARD_FLIP_DURATION_MS,
+    MAX_DONATION_CENTS,
+    TURN_TIMEOUT_SECONDS,
+    initial_deal_animation_duration_ms,
+)
 from lobbies import MAX_PLAYERS, LobbyError, LobbyManager
 
+
+def _last_commit_date() -> str:
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(Path(__file__).resolve().parent),
+                "log",
+                "-1",
+                "--format=%cs",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        logging.getLogger(__name__).warning(
+            "Unable to determine the latest Git commit date.", exc_info=True
+        )
+        return "Unavailable"
+    commit_date = result.stdout.strip()
+    if not commit_date:
+        logging.getLogger(__name__).warning(
+            "Git returned an empty latest commit date."
+        )
+        return "Unavailable"
+    return commit_date
+
+
+LAST_UPDATED_DATE = _last_commit_date()
 app = Dash(__name__, title="</CodeBlackJack>")
 server = app.server
 
@@ -42,9 +90,6 @@ COLORS = {
     "gold": "#d9bd78",
 }
 
-CARD_FLIP_DURATION_MS = 1000
-CARD_DEAL_PAUSE_MS = 250
-CARD_DEAL_INTERVAL_MS = CARD_FLIP_DURATION_MS + CARD_DEAL_PAUSE_MS
 DEALER_CARDS_READY_DELAY_MS = (
     CARD_DEAL_INTERVAL_MS * 3 + CARD_FLIP_DURATION_MS + 50
 )
@@ -63,6 +108,7 @@ def _card_face(
     reveal_delay: Optional[int] = None,
     sweeping: bool = False,
     sweep_delay: int = 0,
+    animation_duration_ms: int = CARD_FLIP_DURATION_MS,
 ) -> html.Div:
     class_name = "playing-card"
     if animation_delay is not None:
@@ -95,7 +141,10 @@ def _card_face(
                     animation_delay
                     if animation_delay is not None
                     else reveal_delay or 0
-                )
+                ),
+                "animationDuration": "{}ms".format(
+                    CARD_EXIT_DURATION_MS if sweeping else animation_duration_ms
+                ),
             },
         ),
         className=class_name,
@@ -110,6 +159,9 @@ def _card_face(
                 else animation_delay
                 if animation_delay is not None
                 else reveal_delay or 0
+            ),
+            "animationDuration": "{}ms".format(
+                CARD_EXIT_DURATION_MS if sweeping else animation_duration_ms
             ),
         },
     )
@@ -357,6 +409,30 @@ def _format_money(amount_cents: int) -> str:
     return "${:,.0f}".format(dollars)
 
 
+def _solo_max_wager_cents(state: dict) -> int:
+    available_cents = state["balance_cents"]
+    if state.get("split_testing_mode"):
+        available_cents //= 2
+    return max_valid_wager_cents(available_cents)
+
+
+def _solo_all_in_button_label(state: dict):
+    wager_cents = _solo_max_wager_cents(state)
+    label = (
+        "All In"
+        if wager_cents == state["balance_cents"]
+        else "Max Bet {}".format(_format_money(wager_cents))
+    )
+    return html.Span(
+        label,
+        className="bet-chip",
+        style={
+            "background": "#59655f",
+            "fontSize": "9px" if label.startswith("Max Bet") else "12px",
+        },
+    )
+
+
 def _balance_flash(state: dict):
     flashes = state.get("balance_flash", [])
     if not flashes:
@@ -435,7 +511,9 @@ def _table_chips(state: dict) -> list:
                 html.Div(
                     "${:,.0f}".format(int(value) / 100),
                     className="table-chip",
-                    style={"background": CHIP_COLORS[int(value)]},
+                    style={
+                        "background": CHIP_COLORS.get(int(value), "#59655f")
+                    },
                 ),
                 html.Span(
                     "×{}".format(count),
@@ -458,6 +536,12 @@ app.layout = html.Div(
         dcc.Store(id="lobby-session", storage_type="session", data={}),
         dcc.Store(id="lobby-view-revision", data=None),
         dcc.Store(id="game-view-revision", data=None),
+        dcc.Store(id="hosted-card-snapshot", data=None),
+        dcc.Store(id="hosted-turn-ready-at", data=None),
+        dcc.Store(id="hosted-score-ready-at", data=None),
+        dcc.Store(id="chat-open", data=False),
+        dcc.Store(id="chat-unread", data=0),
+        dcc.Store(id="chat-last-seen", data=0),
         dcc.Interval(
             id="lobby-refresh",
             interval=5000,
@@ -475,6 +559,14 @@ app.layout = html.Div(
                 html.Div(
                     [
                         html.Div("BLACKJACK / TABLE 01", className="start-kicker"),
+                        html.Div(
+                            "Latest version update: {}".format(LAST_UPDATED_DATE),
+                            style={
+                                "color": COLORS["muted"],
+                                "fontSize": "10px",
+                                "marginTop": "2px",
+                            },
+                        ),
                         html.H1("</CodeBlackJack>", className="start-title"),
                         html.P(
                             "Choose how you want to take a seat.",
@@ -615,8 +707,17 @@ app.layout = html.Div(
             [
                 html.Div(
                     [
-                        html.Div("HOSTED TABLE", className="start-kicker"),
-                        html.H1("Lobby", id="lobby-code-display", className="start-title"),
+                        html.Div(
+                            [
+                                html.Div("HOSTED TABLE", className="start-kicker"),
+                                html.H1(
+                                    "Lobby",
+                                    id="lobby-code-display",
+                                    className="hosted-inline-code",
+                                ),
+                            ],
+                            className="hosted-inline-heading",
+                        ),
                         html.P(
                             id="lobby-role-text",
                             className="start-description",
@@ -672,8 +773,75 @@ app.layout = html.Div(
                     [
                         html.Div(
                             [
-                                html.Div("HOSTED TABLE", className="start-kicker"),
-                                html.H1("Lobby", id="hosted-game-code", className="start-title"),
+                                html.Div(
+                                    [
+                                        html.Div("HOSTED LOBBY:", className="start-kicker"),
+                                        html.H1(
+                                            "Lobby",
+                                            id="hosted-game-code",
+                                            className="hosted-inline-code",
+                                        ),
+                                    ],
+                                    className="hosted-inline-brand",
+                                ),
+                                html.Div(
+                                    [
+                                        html.Div(
+                                            id="hosted-lobby-controls",
+                                            className="hosted-lobby-action-buttons",
+                                        ),
+                                        html.Div(
+                                            [
+                                                html.Button(
+                                                    [
+                                                        html.Span("Global Chat"),
+                                                        html.Span(
+                                                            "",
+                                                            id="chat-badge",
+                                                            className="chat-badge",
+                                                            style={"display": "none"},
+                                                        ),
+                                                    ],
+                                                    id="chat-toggle",
+                                                    n_clicks=0,
+                                                    className="chat-toggle",
+                                                ),
+                                                html.Div(
+                                                    [
+                                                        html.Div(
+                                                            id="chat-messages",
+                                                            className="chat-messages",
+                                                        ),
+                                                        html.Div(
+                                                            [
+                                                                dcc.Input(
+                                                                    id="chat-input",
+                                                                    type="text",
+                                                                    maxLength=500,
+                                                                    placeholder="Message the lobby...",
+                                                                    className="chat-input",
+                                                                    debounce=True,
+                                                                ),
+                                                                html.Button(
+                                                                    "Send",
+                                                                    id="chat-send",
+                                                                    n_clicks=0,
+                                                                    className="deal-button",
+                                                                ),
+                                                            ],
+                                                            className="chat-compose",
+                                                        ),
+                                                    ],
+                                                    id="chat-panel",
+                                                    className="chat-panel",
+                                                    style={"display": "none"},
+                                                ),
+                                            ],
+                                            className="chat-shell",
+                                        ),
+                                    ],
+                                    className="hosted-lobby-options",
+                                ),
                                 html.P(id="hosted-round-message", className="start-description"),
                                 html.P(id="hosted-turn-message", className="lobby-status"),
                             ],
@@ -1166,7 +1334,20 @@ app.layout = html.Div(
                                     n_clicks=0,
                                     className="bet-chip-button",
                                 )
-                                for amount in (5, 10, 25, 50, 100)
+                                for amount in (5, 10, 25, 50, 100, 500, 1000)
+                            ]
+                            + [
+                                html.Button(
+                                    html.Span(
+                                        "All In",
+                                        className="bet-chip",
+                                        style={"background": "#59655f"},
+                                    ),
+                                    id="all-in-button",
+                                    n_clicks=0,
+                                    disabled=True,
+                                    className="bet-chip-button",
+                                )
                             ],
                             className="bet-chip-row",
                         ),
@@ -1305,15 +1486,15 @@ app.index_string = """<!DOCTYPE html>
       .question-hint { margin: 4px 0 12px; padding: 9px 11px; border-left: 2px solid #d9bd78; border-radius: 4px; background: #d9bd7814; color: #e6d7ac; font-size: 12px; line-height: 1.45; }
       .question-modal-card { transform-origin: center; animation: question-expand 450ms cubic-bezier(.16, 1, .3, 1) both; }
       .betting-panel { background: #111a17; border: 1px solid #ffffff14; border-radius: 14px; padding: 18px; margin-top: 0; }
-      .bet-chip-row { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; margin: 18px 0; }
-      .bet-chip-button { min-width: 0; padding: 0; background: transparent; border: 0; }
-      .bet-chip { width: 58px; height: 58px; border: 4px dashed #ffffffbb; border-radius: 50%; display: grid; place-items: center; color: #fff; font-size: 12px; font-weight: 700; text-shadow: 0 1px 3px #000; box-shadow: 0 5px 12px #0006; }
+      .bet-chip-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); justify-items: center; gap: 8px; margin: 18px auto; }
+      .bet-chip-button { width: 100%; min-width: 0; padding: 0; background: transparent; border: 0; display: grid; place-items: center; }
+      .bet-chip { width: 72px; height: 72px; border: 4px dashed #ffffffbb; border-radius: 50%; display: grid; place-items: center; color: #fff; font-size: 12px; font-weight: 700; text-shadow: 0 1px 3px #000; box-shadow: 0 5px 12px #0006; }
       .bet-actions { display: flex; justify-content: center; gap: 10px; }
       .secondary-button { border: 1px solid #ffffff28; background: #22342b; color: #f2f5ef; }
       .deal-button { background: #e9c678; color: #1c211a; border: 1px solid #f0d99f; font-weight: 700; }
       .table-chip-pile { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); justify-items: center; align-items: center; gap: 12px 8px; }
       .chip-stack { display: flex; align-items: center; gap: 5px; }
-      .table-chip { width: 48px; height: 48px; border: 4px dashed #ffffffbb; border-radius: 50%; display: grid; place-items: center; color: #fff; font-size: 10px; font-weight: 700; text-shadow: 0 1px 2px #000; box-shadow: 0 4px 8px #0006; }
+      .table-chip { width: 72px; height: 72px; border: 4px dashed #ffffffbb; border-radius: 50%; display: grid; place-items: center; color: #fff; font-size: 11px; font-weight: 700; text-shadow: 0 1px 2px #000; box-shadow: 0 4px 8px #0006; }
       .chip-stack > span { font-size: 13px !important; }
       .history-panel { margin-top: 16px; padding: 14px 18px; background: #111a17; border: 1px solid #ffffff14; border-radius: 14px; color: #f2f5ef; }
       .history-panel summary { cursor: pointer; color: #d9bd78; font-size: 13px; font-weight: 700; letter-spacing: .5px; }
@@ -1343,6 +1524,13 @@ app.index_string = """<!DOCTYPE html>
             .lobby-code-input { text-transform: uppercase; }
             .lobby-status { margin: 12px 0; color: #b6c2b9; font-size: 13px; line-height: 1.5; }
             .lobby-content { width: min(100%, 620px); margin: 0 auto; }
+            .hosted-inline-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+            .hosted-inline-brand { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+            .hosted-inline-code { margin: 0; color: #f2f5ef; font-family: Georgia, 'Times New Roman', serif; font-size: 28px; font-weight: 600; letter-spacing: 2px; }
+            .hosted-inline-brand .start-kicker { flex: 0 0 auto; }
+            .hosted-lobby-options { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+            .hosted-lobby-action-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+            .hosted-lobby-action-buttons button { min-width: 0; padding: 9px 14px; }
             .hosted-game-shell { min-height: 100vh; padding: 32px 18px; background: radial-gradient(ellipse at 50% 12%, #173c31 0%, #0b1712 48%, #080d0c 78%); color: #f2f5ef; }
             .hosted-game-content { width: min(100%, 1080px); margin: 0 auto; }
             .hosted-game-heading { text-align: center; margin-bottom: 20px; }
@@ -1355,10 +1543,38 @@ app.index_string = """<!DOCTYPE html>
             .hosted-seat-top { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
             .hosted-seat-name { font-weight: 700; }
             .hosted-seat-state { color: #94a39b; font-size: 11px; text-transform: uppercase; }
-            .hosted-seat-bank { display: flex; justify-content: space-between; gap: 8px; color: #b6c2b9; font-size: 12px; }
+            .hosted-seat-bank { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; color: #b6c2b9; font-size: 12px; }
+            .hosted-seat-wager { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+            .hosted-bet-stack { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+            .hosted-chip-stack { display: inline-flex; align-items: center; gap: 3px; }
+            .hosted-chip { width: 54px; height: 54px; display: inline-grid; place-items: center; flex: 0 0 auto; border: 3px dashed #ffffffbb; border-radius: 50%; color: #fff; font-size: 9px; font-weight: 700; text-shadow: 0 1px 2px #000; box-shadow: 0 3px 6px #0006; }
+            .hosted-chip.small { width: 44px; height: 44px; border-width: 2px; font-size: 8px; }
+            .hosted-chip-count { color: #f2f5ef; font-size: 10px; }
+            .hosted-bet-option { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+            .hosted-bet-label { text-align: left; }
+            .hosted-outcome-list { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 8px 0; }
+            .hosted-outcome-flash { display: inline-block; font-size: 15px; font-weight: 800; animation: balance-flash 5.6s ease-out both; }
+            .hosted-outcome-win { color: #58d68d; }
+            .hosted-outcome-loss { color: #ff6b70; }
+            .hosted-outcome-push { color: #d9bd78; }
             .hosted-seat .hand-area { height: auto; min-height: 104px; flex-wrap: wrap; gap: 5px; }
+            .hosted-seat-controls { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: center; gap: 6px; margin-top: 12px; padding-top: 10px; border-top: 1px solid #ffffff14; }
+            .donation-prompt { width: 100%; margin-top: 8px; border-color: #d9bd7866; color: #e6d7ac; }
+            .hosted-bet-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+            .hosted-seat-actions { display: flex; flex-wrap: wrap; align-items: flex-start; align-content: flex-start; justify-content: center; gap: 6px; }
+            .hosted-seat-controls button { min-width: 0; flex: 0 0 auto; align-self: flex-start; padding: 8px 10px; font-size: 12px; }
             .hosted-round-controls { min-height: 70px; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin: 16px 0; padding: 12px; border-top: 1px solid #ffffff20; border-bottom: 1px solid #ffffff20; }
+            .hosted-round-controls:empty { display: none; }
             .hosted-round-controls button { min-width: 0; }
+            .chat-shell { position: relative; display: flex; align-items: center; }
+            .chat-toggle { display: flex; align-items: center; gap: 8px; min-width: 112px; background: #22342b; color: #f2f5ef; border: 1px solid #ffffff28; }
+            .chat-badge { min-width: 18px; height: 18px; display: inline-grid; place-items: center; border-radius: 9px; background: #d94e54; color: #fff; font-size: 11px; font-weight: 700; }
+            .chat-panel { position: absolute; top: calc(100% + 8px); right: 0; z-index: 30; width: min(380px, 90vw); padding: 12px; border: 1px solid #ffffff20; border-radius: 10px; background: #111a17; box-shadow: 0 12px 30px #0008; }
+            .chat-messages { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+            .chat-message { padding: 8px 10px; border-radius: 8px; background: #080d0c; font-size: 13px; overflow-wrap: anywhere; }
+            .chat-message-name { color: #d9bd78; font-weight: 700; margin-right: 6px; }
+            .chat-compose { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; margin-top: 10px; }
+            .chat-input { min-width: 0; width: 100%; padding: 10px; border: 1px solid #ffffff28; border-radius: 8px; background: #080d0c; color: #f2f5ef; }
             .hosted-exit-controls { display: flex; justify-content: center; gap: 8px; }
             .hosted-seat-history { margin-top: 8px; color: #94a39b; font-size: 12px; }
             .lobby-player-list { display: grid; gap: 8px; margin-top: 12px; }
@@ -1377,6 +1593,8 @@ app.index_string = """<!DOCTYPE html>
                 .mode-tile { min-height: 128px; }
                 .lobby-player { align-items: flex-start; }
                 .hosted-game-shell { padding: 24px 12px; }
+                .hosted-inline-heading { flex-wrap: wrap; justify-content: center; }
+                .hosted-lobby-options { flex-wrap: wrap; justify-content: center; }
                 .hosted-dealer-panel { min-height: 160px; }
             }
       @media (min-width: 761px) and (max-height: 960px) {
@@ -1384,12 +1602,12 @@ app.index_string = """<!DOCTYPE html>
         .table-felt { min-height: 0 !important; padding: 12px 32px !important; }
         .hand-area { height: 112px !important; margin: 4px 0 !important; }
         .round-message { font-size: 17px; }
-        .table-chip { width: 40px; height: 40px; font-size: 9px; }
+        .table-chip { width: 46px; height: 46px; font-size: 9px; }
         .table-bet-area { gap: 10px; padding-left: 12px; }
         .game-controls { margin: 10px 0 8px !important; }
         .betting-panel { margin-top: 0; padding: 10px 16px; }
         .bet-chip-row { margin: 8px 0; }
-        .bet-chip { width: 46px; height: 46px; }
+        .bet-chip { width: 52px; height: 52px; }
         .game-controls button, .bet-actions button { padding: 9px 16px; }
       }
       @media (max-height: 820px) {
@@ -1412,7 +1630,7 @@ app.index_string = """<!DOCTYPE html>
         .table-bet-area { gap: 6px; padding: 6px 0 0; }
         .round-message { font-size: 15px; line-height: 1.2; }
         .table-chip-pile { gap: 6px; }
-        .table-chip { width: 34px; height: 34px; font-size: 8px; }
+        .table-chip { width: 40px; height: 40px; font-size: 8px; }
         .game-controls { margin: 6px 0 !important; }
         .game-controls button { padding: 7px 12px; }
         .bottom-panels { gap: 8px; }
@@ -1423,7 +1641,7 @@ app.index_string = """<!DOCTYPE html>
         .add-funds-trigger { margin-top: 5px; padding: 8px 10px; }
         .betting-panel { padding: 10px 12px; }
         .bet-chip-row { gap: 6px; margin: 6px 0; }
-        .bet-chip { width: 40px; height: 40px; font-size: 10px; }
+        .bet-chip { width: 46px; height: 46px; font-size: 10px; }
         .bet-actions button { padding: 7px 12px; }
         .history-panel { margin-top: 8px; padding: 8px 12px; }
         .history-content { margin: 6px 0; }
@@ -1491,7 +1709,7 @@ app.index_string = """<!DOCTYPE html>
         .bottom-panels { grid-template-columns: minmax(0, 1fr); gap: 14px; }
       }
       @media (prefers-reduced-motion: reduce) {
-                .deal-flip, .deal-flip .card-inner, .reveal-flip, .reveal-flip .card-inner, .balance-flash-value, .card-sweep, .score-reveal, .question-modal-card, .mode-tile { animation-duration: 1ms !important; animation-delay: 0ms !important; }
+                .deal-flip, .deal-flip .card-inner, .reveal-flip, .reveal-flip .card-inner, .balance-flash-value, .hosted-outcome-flash, .card-sweep, .score-reveal, .question-modal-card, .mode-tile { animation-duration: 1ms !important; animation-delay: 0ms !important; }
       }
     </style>
   </head>
@@ -1721,7 +1939,14 @@ def manage_lobby_actions(
                 return session, "Player removed.", {"display": "block"}
             if not isinstance(game_revision, int):
                 raise LobbyError("Wait for the current table state before acting.")
-            if action_name == "deal":
+            if action_name.startswith("donate:"):
+                lobby_manager.donate_to_broke_player(
+                    session["code"],
+                    session["player_token"],
+                    action_name.split(":", 1)[1],
+                    game_revision,
+                )
+            elif action_name == "deal":
                 lobby_manager.deal_round(
                     session["code"], session["player_token"], game_revision
                 )
@@ -1809,6 +2034,10 @@ def refresh_lobby_view(
             unavailable_revision,
         )
 
+    current_revision = {"code": lobby["code"], "revision": lobby["revision"]}
+    if current_revision == previous_revision:
+        return (no_update,) * 7
+
     players = []
     for player in lobby["players"]:
         role = "HOST" if player["is_host"] else "PLAYER"
@@ -1846,17 +2075,6 @@ def refresh_lobby_view(
         if lobby["is_host"] and not lobby["game_started"]
         else {"display": "none"}
     )
-    current_revision = {"code": lobby["code"], "revision": lobby["revision"]}
-    if current_revision == previous_revision:
-        return (
-            no_update,
-            no_update,
-            no_update,
-            no_update,
-            no_update,
-            no_update,
-            no_update,
-        )
     return (
         lobby["code"],
         role_text,
@@ -1869,7 +2087,7 @@ def refresh_lobby_view(
 
 
 def _hosted_action_button(
-    label: str,
+    label: object,
     action: str,
     class_name: str = "secondary-button",
     disabled: bool = False,
@@ -1883,36 +2101,109 @@ def _hosted_action_button(
     )
 
 
-def _hosted_controls(view: dict) -> list:
-    viewer_id = view["viewer_player_id"]
-    players = {player["player_id"]: player for player in view["players"]}
-    viewer = players[viewer_id]
-    controls = []
+def _hosted_chip(value_cents: int, small: bool = False) -> html.Span:
+    return html.Span(
+        _format_money(value_cents),
+        className="hosted-chip small" if small else "hosted-chip",
+        style={"background": CHIP_COLORS.get(value_cents, "#59655f")},
+    )
+
+
+def _hosted_bet_chips(chip_counts: dict) -> list:
+    return [
+        html.Div(
+            [
+                _hosted_chip(int(value), small=True),
+                html.Span("×{}".format(count), className="hosted-chip-count")
+                if count > 1
+                else None,
+            ],
+            className="hosted-chip-stack",
+            key=value,
+        )
+        for value, count in sorted(chip_counts.items(), key=lambda item: int(item[0]))
+        if count
+    ]
+
+
+def _hosted_seat_controls(view: dict, player: dict) -> list:
+    if player["player_id"] != view["viewer_player_id"]:
+        return []
+
+    bet_buttons = []
+    action_buttons = []
 
     if view["phase"] == "betting":
-        if viewer["status"] == "betting":
+        if player["status"] == "betting":
             for amount in BET_DENOMINATIONS_CENTS:
-                controls.append(
+                bet_buttons.append(
                     _hosted_action_button(
-                        "${:,.0f}".format(amount / 100),
+                        [
+                            html.Span(
+                                "Bet",
+                                className="hosted-bet-label",
+                            ),
+                            _hosted_chip(amount, small=True),
+                        ],
                         "bet:{}".format(amount),
-                        "load-chip",
-                        viewer["bet_cents"] + amount > viewer["balance_cents"],
+                        "load-chip hosted-bet-option",
+                        not can_add_bet_chip_cents(
+                            player["bet_cents"],
+                            player["balance_cents"],
+                            amount,
+                        ),
                     )
                 )
-            controls.append(
+            bet_buttons.append(
                 _hosted_action_button(
-                    "Ready",
-                    "ready",
-                    "deal-button",
-                    viewer["bet_cents"] <= 0,
+                    [
+                        html.Span(
+                            "All In"
+                            if max_valid_wager_cents(player["balance_cents"])
+                            == player["balance_cents"]
+                            else "Max Bet",
+                            className="hosted-bet-label",
+                        ),
+                        _hosted_chip(
+                            max_valid_wager_cents(player["balance_cents"]),
+                            small=True,
+                        ),
+                    ],
+                    "all-in",
+                    "load-chip hosted-bet-option",
+                    max_valid_wager_cents(player["balance_cents"]) <= 0,
                 )
             )
-            controls.append(_hosted_action_button("Sit out", "sit-out"))
-        elif viewer["status"] == "ready":
-            controls.append(html.Span("Your bet is locked in."))
+            action_buttons.append(
+                _hosted_action_button(
+                    "Bet",
+                    "ready",
+                    "deal-button",
+                    not is_valid_wager_cents(player["bet_cents"]),
+                )
+            )
+            action_buttons.append(
+                _hosted_action_button(
+                    "Clear Bet",
+                    "clear-bet",
+                    disabled=player["bet_cents"] <= 0,
+                )
+            )
+            action_buttons.append(_hosted_action_button("Sit Out", "sit-out"))
+            if (
+                player["bet_cents"] > 0
+                and not is_valid_wager_cents(player["bet_cents"])
+            ):
+                action_buttons.append(
+                    html.Span(
+                        "Bet total must be in $10 increments.",
+                        className="lobby-status",
+                    )
+                )
+        elif player["status"] == "ready":
+            action_buttons.append(html.Span("Your bet is locked in."))
         else:
-            controls.append(html.Span("You are sitting out this round."))
+            action_buttons.append(html.Span("You are sitting out this round."))
 
         if view["viewer_is_host"]:
             ready_players = [
@@ -1923,15 +2214,66 @@ def _hosted_controls(view: dict) -> list:
                 player["status"] in ("ready", "sitting_out")
                 for player in view["players"]
             )
-            controls.append(
-                _hosted_action_button(
-                    "Deal cards",
-                    "deal",
-                    "deal-button",
-                    not all_decided or not ready_players,
+            if all_decided and ready_players:
+                action_buttons.append(
+                    _hosted_action_button(
+                        "Deal cards",
+                        "deal",
+                        "deal-button",
+                    )
                 )
-            )
-    elif view["phase"] == "playing":
+    controls = []
+    if bet_buttons:
+        controls.append(html.Div(bet_buttons, className="hosted-bet-grid"))
+    if action_buttons:
+        controls.append(html.Div(action_buttons, className="hosted-seat-actions"))
+    return controls
+
+
+def _hosted_donation_prompt(view: dict, recipient: dict):
+    if (
+        view["phase"] != "betting"
+        or recipient["balance_cents"] >= WAGER_STEP_CENTS
+        or recipient["player_id"] == view["viewer_player_id"]
+    ):
+        return None
+
+    viewer = next(
+        (
+            player
+            for player in view["players"]
+            if player["player_id"] == view["viewer_player_id"]
+        ),
+        None,
+    )
+    if viewer is None:
+        return None
+
+    shortfall = WAGER_STEP_CENTS - recipient["balance_cents"]
+    donation_cents = min(
+        MAX_DONATION_CENTS,
+        ((shortfall + 99) // 100) * 100,
+    )
+    if (
+        viewer["balance_cents"] < donation_cents
+        or viewer["balance_cents"] - donation_cents < viewer["bet_cents"]
+    ):
+        return None
+
+    return _hosted_action_button(
+        "{} is a broke boy. Send them $5?".format(recipient["name"]),
+        "donate:{}".format(recipient["player_id"]),
+        "secondary-button donation-prompt",
+    )
+
+
+def _hosted_controls(view: dict) -> list:
+    viewer_id = view["viewer_player_id"]
+    players = {player["player_id"]: player for player in view["players"]}
+    viewer = players[viewer_id]
+    controls = []
+
+    if view["phase"] == "playing":
         if view["current_player_id"] == viewer_id:
             controls.extend(
                 [
@@ -1957,13 +2299,136 @@ def _hosted_controls(view: dict) -> list:
                 _hosted_action_button("Next round", "next", "deal-button")
             )
 
-    controls.append(_hosted_action_button("Leave lobby", "leave"))
+    return controls
+
+
+def _hosted_lobby_controls(view: dict) -> list:
+    controls = [_hosted_action_button("Leave lobby", "leave")]
     if view["viewer_is_host"]:
         controls.append(_hosted_action_button("End lobby", "end"))
     return controls
 
 
-def _hosted_player_seats(view: dict) -> list:
+def _hosted_card_animation_delays(
+    view: dict, previous_snapshot: Optional[dict]
+) -> tuple:
+    dealer_cards = [
+        [card["rank"], card["suit"]]
+        for card in view["dealer"]
+    ]
+    if view["dealer_hidden"]:
+        dealer_cards.append(None)
+    player_hands = {
+        player["player_id"]: [
+            [[card["rank"], card["suit"]] for card in hand]
+            for hand in player["hands"]
+        ]
+        for player in view["players"]
+    }
+    snapshot = {
+        "round_number": view["round_number"],
+        "game_revision": view.get("revision"),
+        "dealer_cards": dealer_cards,
+        "player_hands": player_hands,
+    }
+
+    same_round = (
+        isinstance(previous_snapshot, dict)
+        and previous_snapshot.get("round_number") == view["round_number"]
+    )
+    previous_dealer = (
+        previous_snapshot.get("dealer_cards", [])
+        if same_round
+        else []
+    )
+    previous_players = (
+        previous_snapshot.get("player_hands", {})
+        if same_round
+        else {}
+    )
+    players_with_hands = [
+        player for player in view["players"] if player["hands"]
+    ]
+    active_count = len(players_with_hands)
+    player_delays: Dict[str, Dict[int, Dict[int, int]]] = {}
+
+    for player_index, player in enumerate(players_with_hands):
+        player_id = player["player_id"]
+        current_hands = player_hands[player_id]
+        old_hands = previous_players.get(player_id, [])
+        card_delays: Dict[int, Dict[int, int]] = {}
+
+        if not old_hands:
+            for hand_index, hand in enumerate(current_hands):
+                for card_index in range(len(hand)):
+                    if card_index == 0:
+                        delay = player_index * CARD_DEAL_INTERVAL_MS
+                    elif card_index == 1:
+                        delay = (active_count + player_index) * CARD_DEAL_INTERVAL_MS
+                    else:
+                        delay = (
+                            2 * active_count + card_index + hand_index
+                        ) * CARD_DEAL_INTERVAL_MS
+                    card_delays.setdefault(hand_index, {})[card_index] = delay
+        elif len(old_hands) == 1 and len(current_hands) > 1:
+            for hand_index, hand in enumerate(current_hands):
+                if len(hand) > 1:
+                    card_delays.setdefault(hand_index, {})[1] = (
+                        hand_index * CARD_DEAL_INTERVAL_MS
+                    )
+        else:
+            changed_cards = []
+            for hand_index, hand in enumerate(current_hands):
+                old_hand = old_hands[hand_index] if hand_index < len(old_hands) else []
+                for card_index, card in enumerate(hand):
+                    if card_index >= len(old_hand) or old_hand[card_index] != card:
+                        changed_cards.append((hand_index, card_index))
+            for index, (hand_index, card_index) in enumerate(changed_cards):
+                card_delays.setdefault(hand_index, {})[card_index] = (
+                    index * CARD_DEAL_INTERVAL_MS
+                )
+
+        if card_delays:
+            player_delays[player_id] = card_delays
+
+    dealer_animation_delays: Dict[int, int] = {}
+    dealer_reveal_delays: Dict[int, int] = {}
+    if not previous_dealer:
+        for index in range(len(dealer_cards)):
+            if index == 0:
+                delay = 2 * active_count * CARD_DEAL_INTERVAL_MS
+            elif index == 1:
+                delay = (2 * active_count + 1) * CARD_DEAL_INTERVAL_MS
+            else:
+                delay = (2 * active_count + index) * CARD_DEAL_INTERVAL_MS
+            dealer_animation_delays[index] = delay
+    else:
+        changed_dealer_cards = []
+        for index, card in enumerate(dealer_cards):
+            if index < len(previous_dealer) and previous_dealer[index] is None:
+                dealer_reveal_delays[index] = 0
+            elif index >= len(previous_dealer) or previous_dealer[index] != card:
+                changed_dealer_cards.append(index)
+        for index, card_index in enumerate(changed_dealer_cards):
+            dealer_animation_delays[card_index] = (
+                CARD_FLIP_DURATION_MS + index * CARD_DEAL_INTERVAL_MS
+                if dealer_reveal_delays
+                else index * CARD_DEAL_INTERVAL_MS
+            )
+
+    return (
+        dealer_animation_delays,
+        dealer_reveal_delays,
+        player_delays,
+        snapshot,
+    )
+
+
+def _hosted_player_seats(
+    view: dict,
+    animation_delays: Optional[Dict[str, Dict[int, Dict[int, int]]]] = None,
+    reveal_scores: bool = True,
+) -> list:
     seats = []
     for player in view["players"]:
         is_current = player["player_id"] == view["current_player_id"]
@@ -1978,32 +2443,40 @@ def _hosted_player_seats(view: dict) -> list:
         hand_views = []
         if player["hands"]:
             for index, hand in enumerate(player["hands"]):
-                current_hand = is_current and index == player["active_hand_index"]
                 hand_status = player["hand_statuses"][index]
-                cards = _hand_cards(hand)
-                outcome = (
-                    " · {}".format(player["hand_outcomes"][index].title())
-                    if index < len(player["hand_outcomes"])
-                    else " · {}".format(hand_status.title())
-                    if hand_status != "playing"
-                    else ""
+                is_split = player["has_split"]
+                active_hand = index == player["active_hand_index"] and (
+                    is_current or (is_split and hand_status == "playing")
+                )
+                cards = _hand_cards(
+                    hand,
+                    animation_delays=(
+                        (animation_delays or {})
+                        .get(player["player_id"], {})
+                        .get(index)
+                    ),
+                )
+                hand_label = (
+                    "Hand {}: {}".format(
+                        index + 1, hand_total(hand) if reveal_scores else "—"
+                    )
+                    if is_split
+                    else "Hand: {}".format(
+                        hand_total(hand) if reveal_scores else "—"
+                    )
                 )
                 hand_views.append(
                     html.Div(
                         [
                             html.Div(
-                                "Hand {} · {}{}".format(
-                                    index + 1,
-                                    hand_total(hand),
-                                    outcome,
-                                ),
+                                hand_label,
                                 className="split-hand-label",
                             ),
                             html.Div(cards, className="split-hand-cards"),
                         ],
                         className=(
                             "split-hand-view active"
-                            if current_hand
+                            if active_hand
                             else "split-hand-view"
                         ),
                     )
@@ -2023,13 +2496,75 @@ def _hosted_player_seats(view: dict) -> list:
             ),
             html.Div(
                 [
-                    html.Span("Balance ${:,.2f}".format(player["balance_cents"] / 100)),
-                    html.Span("Bet ${:,.2f}".format(player["bet_cents"] / 100)),
+                    html.Span(
+                        "Balance {}".format(
+                            _format_money(player["balance_cents"])
+                        )
+                    ),
+                    html.Div(
+                        [
+                            html.Span(
+                                "Bet {}".format(
+                                    _format_money(player["bet_cents"])
+                                )
+                            ),
+                            html.Div(
+                                _hosted_bet_chips(player.get("bet_chips", {})),
+                                className="hosted-bet-stack",
+                            ),
+                        ],
+                        className="hosted-seat-wager",
+                    ),
                 ],
                 className="hosted-seat-bank",
             ),
             html.Div(hand_views, className="split-hand-container"),
         ]
+        if (
+            reveal_scores
+            and view["phase"] == "finished"
+            and player["hand_outcomes"]
+        ):
+            outcome_flashes = []
+            for index, outcome in enumerate(player["hand_outcomes"]):
+                wager = player["hand_bets_cents"][index]
+                if outcome == "win":
+                    hand = player["hands"][index]
+                    is_natural = (
+                        not player["has_split"]
+                        and len(hand) == 2
+                        and hand_total(hand) == 21
+                    )
+                    winnings = wager * 3 // 2 if is_natural else wager
+                    label = "Win! +{}".format(_format_money(winnings))
+                elif outcome == "loss":
+                    label = "Loss... -{}".format(_format_money(wager))
+                else:
+                    label = "Push · {} returned".format(_format_money(wager))
+                outcome_flashes.append(
+                    html.Span(
+                        label,
+                        className="hosted-outcome-flash hosted-outcome-{}".format(
+                            outcome
+                        ),
+                        key="{}:{}:{}".format(
+                            view.get("round_number", 0),
+                            player["player_id"],
+                            index,
+                        ),
+                    )
+                )
+            seat_children.append(
+                html.Div(outcome_flashes, className="hosted-outcome-list")
+            )
+        seat_controls = _hosted_seat_controls(view, player)
+        if seat_controls:
+            seat_children.append(
+                html.Div(seat_controls, className="hosted-seat-controls")
+            )
+        donation_prompt = _hosted_donation_prompt(view, player)
+        if donation_prompt:
+            seat_children.append(donation_prompt)
         if view["viewer_is_host"] and player["player_id"] != view["viewer_player_id"]:
             seat_children.append(
                 _hosted_action_button(
@@ -2040,7 +2575,11 @@ def _hosted_player_seats(view: dict) -> list:
         seats.append(
             html.Section(
                 seat_children,
-                className="hosted-seat active" if is_current else "hosted-seat",
+                className=(
+                    "hosted-seat active"
+                    if is_current or player["has_split"]
+                    else "hosted-seat"
+                ),
             )
         )
     return seats
@@ -2070,6 +2609,46 @@ def _hosted_history(records: list) -> object:
 
 
 @app.callback(
+    Output("chat-panel", "style"),
+    Output("chat-open", "data"),
+    Output("chat-unread", "data"),
+    Input("chat-toggle", "n_clicks"),
+    State("chat-open", "data"),
+)
+def toggle_lobby_chat(n_clicks: int, chat_open: bool) -> tuple:
+    is_open = bool(chat_open)
+    if n_clicks:
+        is_open = not is_open
+    return (
+        {"display": "block"} if is_open else {"display": "none"},
+        is_open,
+        0 if is_open else no_update,
+    )
+
+
+@app.callback(
+    Output("chat-input", "value"),
+    Input("chat-send", "n_clicks"),
+    State("chat-input", "value"),
+    State("lobby-session", "data"),
+)
+def send_lobby_chat(n_clicks: int, message: Optional[str], session: Optional[dict]) -> str:
+    if not n_clicks:
+        return no_update
+    if not isinstance(session, dict) or not session.get("code"):
+        return ""
+    try:
+        lobby_manager.post_chat(
+            session["code"],
+            session["player_token"],
+            message or "",
+        )
+    except (LobbyError, KeyError, TypeError):
+        return message or ""
+    return ""
+
+
+@app.callback(
     Output("hosted-game-code", "children"),
     Output("hosted-round-message", "children"),
     Output("hosted-turn-message", "children"),
@@ -2079,17 +2658,35 @@ def _hosted_history(records: list) -> object:
     Output("hosted-round-controls", "children"),
     Output("hosted-player-history", "children"),
     Output("game-view-revision", "data"),
+    Output("chat-messages", "children"),
+    Output("chat-badge", "children"),
+    Output("chat-badge", "style"),
+    Output("chat-last-seen", "data"),
+    Output("hosted-lobby-controls", "children"),
+    Output("hosted-card-snapshot", "data"),
+    Output("hosted-turn-ready-at", "data"),
+    Output("hosted-score-ready-at", "data"),
     Input("game-refresh", "n_intervals"),
     Input("lobby-session", "data"),
+    State("chat-open", "data"),
+    State("chat-last-seen", "data"),
     State("game-view-revision", "data"),
+    State("hosted-card-snapshot", "data"),
+    State("hosted-turn-ready-at", "data"),
+    State("hosted-score-ready-at", "data"),
 )
 def refresh_hosted_game_view(
     intervals: int,
     session: Optional[dict],
+    chat_open: bool,
+    chat_last_seen: object,
     previous_revision: object,
+    previous_card_snapshot: Optional[dict],
+    previous_turn_ready_at: object,
+    previous_score_ready_at: object,
 ) -> tuple:
     if not isinstance(session, dict) or not session.get("code"):
-        return "HOSTED TABLE", "", "", "", [], [], [], [], None
+        return "HOSTED LOBBY", "", "", "", [], [], [], [], None, [], "", {"display": "none"}, 0, [], None, None, None
     try:
         view = lobby_manager.get_game_view(
             session["code"], session["player_token"]
@@ -2100,9 +2697,9 @@ def refresh_hosted_game_view(
             "unavailable": str(error),
         }
         if unavailable_revision == previous_revision:
-            return (no_update,) * 9
+            return (no_update,) * 17
         return (
-            session.get("code", "HOSTED TABLE"),
+            session.get("code", "HOSTED LOBBY"),
             "",
             str(error),
             "",
@@ -2111,11 +2708,19 @@ def refresh_hosted_game_view(
             [],
             [],
             unavailable_revision,
+            [],
+            "",
+            {"display": "none"},
+            0,
+            [],
+            None,
+            None,
+            None,
         )
     if view is None:
         waiting_revision = {"code": session["code"], "waiting": True}
         if waiting_revision == previous_revision:
-            return (no_update,) * 9
+            return (no_update,) * 17
         return (
             session["code"],
             "Waiting for the host to start the game.",
@@ -2126,13 +2731,120 @@ def refresh_hosted_game_view(
             [],
             [],
             waiting_revision,
+            [],
+            "",
+            {"display": "none"},
+            0,
+            [],
+            None,
+            None,
+            None,
         )
 
     revision = view["lobby_revision"]
     changed = revision != previous_revision
-    dealer_cards = [_card_face(card) for card in view["dealer"]]
-    if view["dealer_hidden"]:
-        dealer_cards.append(_card_face({"rank": "", "suit": "♠"}, hidden=True))
+    game_changed = (
+        not isinstance(previous_card_snapshot, dict)
+        or previous_card_snapshot.get("round_number") != view["round_number"]
+        or previous_card_snapshot.get("game_revision") != view["revision"]
+    )
+    previous_player_hands = (
+        previous_card_snapshot.get("player_hands", {})
+        if isinstance(previous_card_snapshot, dict)
+        else {}
+    )
+    initial_deal = (
+        view["phase"] == "playing"
+        and not any(previous_player_hands.values())
+    )
+    dealer_cards = no_update
+    player_seats = no_update
+    history = no_update
+    card_snapshot = previous_card_snapshot
+    turn_ready_at = previous_turn_ready_at
+    score_ready_at = previous_score_ready_at
+    if game_changed:
+        (
+            dealer_animation_delays,
+            dealer_reveal_delays,
+            player_animation_delays,
+            card_snapshot,
+        ) = _hosted_card_animation_delays(view, previous_card_snapshot)
+        dealer_cards = [
+            _card_face(
+                card,
+                animation_delay=dealer_animation_delays.get(index),
+                reveal_delay=dealer_reveal_delays.get(index),
+            )
+            for index, card in enumerate(view["dealer"])
+        ]
+        if view["dealer_hidden"]:
+            hidden_index = len(view["dealer"])
+            dealer_cards.append(
+                _card_face(
+                    {"rank": "", "suit": "♠"},
+                    hidden=True,
+                    animation_delay=dealer_animation_delays.get(hidden_index),
+                )
+            )
+        animation_delays = (
+            list(dealer_animation_delays.values())
+            + list(dealer_reveal_delays.values())
+            + [
+                delay
+                for player_hands in player_animation_delays.values()
+                for hand_delays in player_hands.values()
+                for delay in hand_delays.values()
+            ]
+        )
+        if animation_delays:
+            animation_duration_ms = (
+                max(animation_delays) + CARD_FLIP_DURATION_MS
+            )
+            score_ready_at = time.time() + animation_duration_ms / 1000
+        else:
+            score_ready_at = None
+        if initial_deal:
+            turn_ready_at = score_ready_at
+        else:
+            turn_ready_at = None
+
+    score_ready = True
+    if isinstance(score_ready_at, (int, float)):
+        score_ready = time.time() >= score_ready_at
+        if score_ready:
+            score_ready_at = None
+    else:
+        score_ready_at = None
+    scores_became_ready = (
+        previous_score_ready_at is not None
+        and score_ready_at is None
+        and score_ready
+    )
+    if game_changed:
+        player_seats = _hosted_player_seats(
+            view,
+            player_animation_delays,
+            reveal_scores=score_ready,
+        )
+        if score_ready:
+            history = _hosted_history(view["viewer_history"])
+    elif scores_became_ready:
+        player_seats = _hosted_player_seats(view)
+        history = _hosted_history(view["viewer_history"])
+
+    controls_ready = True
+    if view["phase"] == "playing" and isinstance(turn_ready_at, (int, float)):
+        controls_ready = time.time() >= turn_ready_at
+        if controls_ready:
+            turn_ready_at = None
+    elif view["phase"] != "playing":
+        turn_ready_at = None
+    controls_became_ready = (
+        previous_turn_ready_at is not None
+        and turn_ready_at is None
+        and controls_ready
+    )
     active_player = next(
         (
             player["name"]
@@ -2142,24 +2854,86 @@ def refresh_hosted_game_view(
         None,
     )
     turn_message = (
-        "{} has the turn. Act within 30 seconds.".format(active_player)
+        "Dealing cards..."
+        if initial_deal or not controls_ready
+        else "{} has the turn. Act within {} seconds.".format(
+            active_player, TURN_TIMEOUT_SECONDS
+        )
         if active_player
         else ""
     )
+    dealer_score = no_update
+    if game_changed or scores_became_ready:
+        dealer_score = (
+            "Total {}".format(view["dealer_total"])
+            if score_ready and view["dealer"]
+            else "Total —"
+        )
+    round_controls = no_update
+    if initial_deal or (
+        game_changed and view["phase"] == "finished" and not score_ready
+    ):
+        round_controls = []
+    elif (
+        game_changed
+        or controls_became_ready
+        or (scores_became_ready and view["phase"] == "finished")
+    ):
+        round_controls = _hosted_controls(view)
+    chat_messages = view.get("chat", [])
+    chat_children = (
+        [
+            html.Div(
+                [
+                    html.Span(message["name"], className="chat-message-name"),
+                    html.Span(message["message"]),
+                ],
+                className="chat-message",
+                key=str(message["id"]),
+            )
+            for message in chat_messages
+        ]
+        if changed
+        else no_update
+    )
+    last_seen = chat_last_seen if isinstance(chat_last_seen, int) else 0
+    if chat_open:
+        unread = 0
+        latest_seen = view.get("chat_revision", 0)
+    else:
+        unread = sum(
+            1
+            for message in chat_messages
+            if message["id"] > last_seen
+            and message["player_id"] != view["viewer_player_id"]
+        )
+        latest_seen = last_seen
+    badge_text = str(unread) if unread else ""
+    badge_style = (
+        {"display": "inline-grid"}
+        if unread
+        else {"display": "none"}
+    )
     return (
         view["code"] if changed else no_update,
-        view["message"] if changed else no_update,
-        turn_message if changed else no_update,
-        (
-            "Total {}".format(view["dealer_total"])
-            if changed and view["dealer"]
-            else "Total —" if changed else no_update
-        ),
-        dealer_cards if changed else no_update,
-        _hosted_player_seats(view) if changed else no_update,
-        _hosted_controls(view) if changed else no_update,
-        _hosted_history(view["viewer_history"]) if changed else no_update,
+        view["message"] if game_changed else no_update,
+        turn_message if game_changed or controls_became_ready else no_update,
+        dealer_score,
+        dealer_cards,
+        player_seats,
+        round_controls,
+        history,
         revision if changed else no_update,
+        chat_children,
+        badge_text,
+        badge_style,
+        latest_seen,
+        _hosted_lobby_controls(view) if changed else no_update,
+        card_snapshot if game_changed else no_update,
+        turn_ready_at if turn_ready_at != previous_turn_ready_at else no_update,
+        score_ready_at
+        if score_ready_at != previous_score_ready_at
+        else no_update,
     )
 
 
@@ -2183,6 +2957,9 @@ def refresh_hosted_game_view(
     Output("betting-panel", "style"),
     Output("balance-loaders", "style"),
     Output("balance-load-section", "style"),
+    Output("all-in-button", "disabled"),
+    Output("all-in-button", "children"),
+    Output({"type": "bet-chip", "value": ALL}, "disabled"),
     Output("clear-bet-button", "disabled"),
     Output("deal-button", "disabled"),
     Output("card-exit-timer", "disabled"),
@@ -2217,6 +2994,7 @@ def refresh_hosted_game_view(
     Input("hit-button", "n_clicks"),
     Input("stand-button", "n_clicks"),
     Input("split-button", "n_clicks"),
+    Input("all-in-button", "n_clicks"),
     Input("clear-bet-button", "n_clicks"),
     Input({"type": "bet-chip", "value": ALL}, "n_clicks"),
     Input("add-funds-button", "n_clicks"),
@@ -2238,6 +3016,7 @@ def play_round(
     hit_clicks: int,
     stand_clicks: int,
     split_clicks: int,
+    all_in_clicks: int,
     clear_clicks: int,
     bet_chip_clicks: list,
     add_funds_clicks: int,
@@ -2321,6 +3100,8 @@ def play_round(
             state["message"] = "Close the learning summary before dealing."
         elif state["wager_settled"] or state["bet_cents"] <= 0:
             state["message"] = "Choose at least one chip before dealing."
+        elif not is_valid_wager_cents(state["bet_cents"]):
+            state["message"] = "Bets must be in $10 increments."
         elif (
             state.get("split_testing_mode")
             and state["balance_cents"] < state["bet_cents"] * 2
@@ -2332,22 +3113,25 @@ def play_round(
         else:
             shoe = state.get("shoe")
             state = commit_bet(state)
-            state = start_round(
-                shoe,
-                state,
-                split_testing=state.get("split_testing_mode", False),
-            )
-            dealer_deal_ready_timer_disabled = state["phase"] != "playing"
-            player_animation_delays = {
-                0: 0,
-                1: CARD_DEAL_INTERVAL_MS,
-            }
-            dealer_animation_delays = {
-                0: CARD_DEAL_INTERVAL_MS * 2,
-                1: CARD_DEAL_INTERVAL_MS * 3,
-            }
+            if state.get("wager_debited"):
+                state = start_round(
+                    shoe,
+                    state,
+                    split_testing=state.get("split_testing_mode", False),
+                )
+                dealer_deal_ready_timer_disabled = state["phase"] != "playing"
+                player_animation_delays = {
+                    0: 0,
+                    1: CARD_DEAL_INTERVAL_MS,
+                }
+                dealer_animation_delays = {
+                    0: CARD_DEAL_INTERVAL_MS * 2,
+                    1: CARD_DEAL_INTERVAL_MS * 3,
+                }
     elif isinstance(action, dict) and action.get("type") == "bet-chip":
         state = place_bet(state, int(action["value"]) * 100)
+    elif action == "all-in-button":
+        state = place_all_in(state)
     elif action == "clear-bet-button":
         state = clear_bet(state)
     elif action == "hit-button":
@@ -2423,9 +3207,22 @@ def play_round(
         exit_timer_interval = state.get("card_exit_delay_ms", CARD_EXIT_DELAY_MS)
 
     in_round = state["phase"] == "playing"
+    bet_chip_disabled = [
+        state.get("hosted", False)
+        or state.get("summary_open", False)
+        or state["phase"] in ("playing", "finished")
+        or not can_add_bet_chip_cents(
+            state["bet_cents"],
+            state["balance_cents"],
+            amount,
+        )
+        for amount in BET_DENOMINATIONS_CENTS
+    ]
     funding_enabled = not state.get("hosted", False)
     can_add_funds = (
-        funding_enabled and state["balance_cents"] == 0 and not in_round
+        funding_enabled
+        and state["balance_cents"] < WAGER_STEP_CENTS
+        and not in_round
     )
     history = state.get("round_history", [])
     question = state.get("current_question") or {}
@@ -2498,11 +3295,21 @@ def play_round(
         _format_money(state["balance_cents"]),
         _balance_flash(state),
         _format_money(state["bet_cents"]),
-        {"display": "none"} if state["phase"] == "finished" else {},
+        {"display": "none"}
+        if in_round or state["phase"] == "finished"
+        else {},
         {} if can_add_funds else {"display": "none"},
         {} if can_add_funds else {"display": "none"},
+        state.get("hosted", False)
+        or in_round
+        or state["wager_settled"]
+        or _solo_max_wager_cents(state) <= 0,
+        _solo_all_in_button_label(state),
+        bet_chip_disabled,
         state["phase"] != "ready" or state["wager_settled"],
-        in_round or state["wager_settled"] or state["bet_cents"] <= 0,
+        in_round
+        or state["wager_settled"]
+        or not is_valid_wager_cents(state["bet_cents"]),
         exit_timer_disabled,
         sweep_timer_disabled,
         result_timer_interval,
