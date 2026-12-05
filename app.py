@@ -867,11 +867,19 @@ app.layout = html.Div(
                                         ),
                                         id="balance-loaders",
                                         className="load-chip-grid",
-                                        style={"display": "block"},
+                                        style={
+                                            "display": "none"
+                                            if initial_game_state.get("hosted")
+                                            else "block"
+                                        },
                                     ),
                                     id="balance-load-section",
                                     className="balance-load-section",
-                                    style={"display": "block"},
+                                    style={
+                                        "display": "none"
+                                        if initial_game_state.get("hosted")
+                                        else "block"
+                                    },
                                 ),
                             ],
                             className="bank-panel",
@@ -1285,7 +1293,23 @@ def play_round(
     result_timer_interval = 1000
     exit_timer_interval = CARD_EXIT_DELAY_MS
 
-    if action == "card-exit-timer":
+    funding_action = (
+        isinstance(action, str)
+        and action in {
+            "add-funds-button",
+            "close-funding-picker",
+            "submit-question-button",
+            "close-learning-summary",
+        }
+        or isinstance(action, dict)
+        and action.get("type") == "funding-amount"
+    )
+
+    if state.get("hosted") and funding_action:
+        state["message"] = (
+            "Coding questions and balance funding are only available in solo play."
+        )
+    elif action == "card-exit-timer":
         state["cards_exiting"] = True
         exit_timer_disabled = True
         sweep_timer_disabled = False
@@ -1421,7 +1445,10 @@ def play_round(
         exit_timer_interval = state.get("card_exit_delay_ms", CARD_EXIT_DELAY_MS)
 
     in_round = state["phase"] == "playing"
-    can_add_funds = state["balance_cents"] == 0 and not in_round
+    funding_enabled = not state.get("hosted", False)
+    can_add_funds = (
+        funding_enabled and state["balance_cents"] == 0 and not in_round
+    )
     history = state.get("round_history", [])
     question = state.get("current_question") or {}
     summary = state.get("learning_summary") or {}
@@ -1438,7 +1465,8 @@ def play_round(
         "inset": "0",
         "zIndex": "10",
         "display": "flex"
-        if state.get("question_open") or state.get("funding_picker_open")
+        if funding_enabled
+        and (state.get("question_open") or state.get("funding_picker_open"))
         else "none",
         "alignItems": "center",
         "justifyContent": "center",
@@ -1446,7 +1474,9 @@ def play_round(
         "background": "#000000b8",
     }
     funding_amount_panel_style = {
-        "display": "block" if state.get("funding_picker_open") else "none",
+        "display": "block"
+        if funding_enabled and state.get("funding_picker_open")
+        else "none",
         "width": "min(100%, 430px)",
         "padding": "26px",
         "borderRadius": "14px",
@@ -1455,7 +1485,9 @@ def play_round(
         "boxShadow": "0 18px 60px #000000aa",
     }
     question_panel_style = {
-        "display": "block" if state.get("question_open") else "none",
+        "display": "block"
+        if funding_enabled and state.get("question_open")
+        else "none",
         "width": "min(100%, 560px)",
         "padding": "26px",
         "borderRadius": "14px",
@@ -1468,7 +1500,9 @@ def play_round(
         "position": "fixed",
         "inset": "0",
         "zIndex": "20",
-        "display": "flex" if state.get("summary_open") else "none",
+        "display": "flex"
+        if funding_enabled and state.get("summary_open")
+        else "none",
         "alignItems": "center",
         "justifyContent": "center",
         "padding": "20px",

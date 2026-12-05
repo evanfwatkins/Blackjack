@@ -694,8 +694,15 @@ def split_hand(state: dict) -> dict:
     return state
 
 
-def new_game_state() -> dict:
+def new_game_state(
+    hosted: bool = False,
+    initial_balance_cents: int = INITIAL_BALANCE_CENTS,
+) -> dict:
+    if initial_balance_cents < 0:
+        raise ValueError("Initial balance cannot be negative.")
+
     state = {
+        "hosted": hosted,
         "phase": "ready",
         "result": None,
         "message": "Add to your balance to start playing.",
@@ -709,7 +716,7 @@ def new_game_state() -> dict:
         "split_testing_mode": False,
         "dealer": [],
         "player_blackjack": False,
-        "balance_cents": INITIAL_BALANCE_CENTS,
+        "balance_cents": initial_balance_cents,
         "bet_cents": 0,
         "table_chips": {},
         "wager_settled": True,
