@@ -592,7 +592,7 @@ app.layout = html.Div(
                                         html.Span("CREATE A TABLE", className="mode-kicker"),
                                         html.Strong("Host Lobby", className="mode-title"),
                                         html.Span(
-                                            "Set up a shared table for up to four players.",
+                                            "Set up a shared table for up to six players.",
                                             className="mode-description",
                                         ),
                                     ],

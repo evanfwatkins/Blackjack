@@ -24,7 +24,8 @@ class LobbyManagerTests(unittest.TestCase):
         self.assertNotIn("player_token", host_view["players"][0])
         self.assertNotEqual(host["player_token"], guest["player_token"])
 
-    def test_lobby_rejects_a_fifth_player(self) -> None:
+    def test_lobby_allows_six_players_and_rejects_a_seventh(self) -> None:
+        self.assertEqual(MAX_PLAYERS, 6)
         host = self.create_host()
         for index in range(MAX_PLAYERS - 1):
             self.manager.join_lobby(host["code"], "Guest {}".format(index))

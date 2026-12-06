@@ -9,7 +9,7 @@ from typing import Callable, Dict, List, Optional
 from hosted_game import HostedGameError, HostedRound
 
 
-MAX_PLAYERS = 4
+MAX_PLAYERS = 6
 MAX_PLAYER_NAME_LENGTH = 15
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
