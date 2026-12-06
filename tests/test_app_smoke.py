@@ -263,11 +263,27 @@ class DashSmokeTests(unittest.TestCase):
                 )
 
         self.assertEqual(dealing[2], "Dealing cards...")
-        self.assertEqual(dealing[3], "Total —")
+        self.assertEqual(
+            [
+                (step.children, step.style["animationDelay"])
+                for step in dealing[3].children
+            ],
+            [
+                ("Total —", "0ms"),
+                ("Total 6", "{}ms".format(2 * CARD_DEAL_INTERVAL_MS + CARD_FLIP_DURATION_MS)),
+            ],
+        )
         self.assertEqual(dealing[6], [])
         self.assertEqual(
-            dealing[5][0].children[2].children[0].children[0].children,
-            "Hand: —",
+            [
+                (step.children, step.style["animationDelay"])
+                for step in dealing[5][0].children[2].children[0].children[0].children.children
+            ],
+            [
+                ("Hand: —", "0ms"),
+                ("Hand: 11", "{}ms".format(CARD_FLIP_DURATION_MS)),
+                ("Hand: 20", "{}ms".format(CARD_DEAL_INTERVAL_MS + CARD_FLIP_DURATION_MS)),
+            ],
         )
         self.assertEqual(ready[2], "Host has the turn. Act within 30 seconds.")
         self.assertEqual(ready[3], "Total 6")
@@ -349,10 +365,19 @@ class DashSmokeTests(unittest.TestCase):
                     pending[-1],
                 )
 
-        self.assertEqual(pending[3], "Total —")
+        self.assertEqual(
+            [
+                (step.children, step.style["animationDelay"])
+                for step in pending[3].children
+            ],
+            [
+                ("Total 6", "0ms"),
+                ("Total 15", "{}ms".format(CARD_FLIP_DURATION_MS)),
+            ],
+        )
         self.assertEqual(
             pending[5][0].children[2].children[0].children[0].children,
-            "Hand: —",
+            "Hand: 20",
         )
         self.assertEqual(len(pending[5][0].children), 3)
         self.assertEqual(pending[6], [])
@@ -365,6 +390,166 @@ class DashSmokeTests(unittest.TestCase):
         self.assertEqual(
             revealed[7].children[1].children[0].children[0].children,
             "20",
+        )
+
+    def test_hosted_scores_increment_card_by_card_on_deal_hit_and_dealer_draw(self) -> None:
+        base_player = {
+            "player_id": "host",
+            "name": "Host",
+            "status": "playing",
+            "balance_cents": 99_000,
+            "bet_cents": 1_000,
+            "bet_chips": {"1000": 1},
+            "hands": [[
+                {"rank": "7", "suit": "♠"},
+                {"rank": "7", "suit": "♥"},
+            ]],
+            "hand_bets_cents": [1_000],
+            "hand_statuses": ["playing"],
+            "hand_outcomes": [],
+            "active_hand_index": 0,
+            "has_split": False,
+        }
+        deal_view = {
+            "code": "ABC234",
+            "lobby_revision": 5,
+            "revision": 2,
+            "round_number": 1,
+            "phase": "playing",
+            "message": "Players take turns.",
+            "dealer": [{"rank": "6", "suit": "♠"}],
+            "dealer_hidden": True,
+            "dealer_total": 6,
+            "players": [base_player],
+            "current_player_id": "host",
+            "viewer_player_id": "host",
+            "viewer_is_host": True,
+            "viewer_history": [],
+            "chat": [],
+            "chat_revision": 0,
+        }
+        hit_view = {
+            **deal_view,
+            "lobby_revision": 6,
+            "revision": 3,
+            "players": [
+                {
+                    **base_player,
+                    "hands": [[
+                        {"rank": "7", "suit": "♠"},
+                        {"rank": "7", "suit": "♥"},
+                        {"rank": "3", "suit": "♦"},
+                    ]],
+                }
+            ],
+        }
+        finish_view = {
+            **hit_view,
+            "lobby_revision": 7,
+            "revision": 4,
+            "phase": "finished",
+            "message": "Round complete.",
+            "dealer": [
+                {"rank": "6", "suit": "♠"},
+                {"rank": "10", "suit": "♣"},
+                {"rank": "2", "suit": "♥"},
+            ],
+            "dealer_hidden": False,
+            "dealer_total": 18,
+            "current_player_id": None,
+            "players": [
+                {
+                    **base_player,
+                    "status": "finished",
+                    "hands": [[
+                        {"rank": "7", "suit": "♠"},
+                        {"rank": "7", "suit": "♥"},
+                        {"rank": "3", "suit": "♦"},
+                        {"rank": "4", "suit": "♣"},
+                    ]],
+                    "hand_statuses": ["stood"],
+                    "hand_outcomes": ["win"],
+                }
+            ],
+        }
+        session = {"code": "ABC234", "player_token": "token"}
+
+        with patch.object(
+            lobby_manager,
+            "get_game_view",
+            side_effect=[deal_view, hit_view, finish_view],
+        ):
+            with patch(
+                "app.time.time",
+                side_effect=[1000, 1000, 1000, 1005, 1005, 1010, 1010],
+            ):
+                dealt = refresh_hosted_game_view(
+                    0, session, False, 0, None, None, None, None
+                )
+                hit = refresh_hosted_game_view(
+                    1,
+                    session,
+                    False,
+                    0,
+                    5,
+                    dealt[-3],
+                    None,
+                    None,
+                )
+                finished = refresh_hosted_game_view(
+                    2,
+                    session,
+                    False,
+                    0,
+                    6,
+                    hit[-3],
+                    None,
+                    None,
+                )
+
+        self.assertEqual(
+            [
+                (step.children, step.style["animationDelay"])
+                for step in dealt[5][0].children[2].children[0].children[0].children.children
+            ],
+            [
+                ("Hand: —", "0ms"),
+                ("Hand: 7", "{}ms".format(CARD_FLIP_DURATION_MS)),
+                ("Hand: 14", "{}ms".format(CARD_DEAL_INTERVAL_MS + CARD_FLIP_DURATION_MS)),
+            ],
+        )
+        self.assertEqual(
+            [
+                (step.children, step.style["animationDelay"])
+                for step in hit[5][0].children[2].children[0].children[0].children.children
+            ],
+            [
+                ("Hand: 14", "0ms"),
+                ("Hand: 17", "{}ms".format(CARD_FLIP_DURATION_MS)),
+            ],
+        )
+        self.assertEqual(hit[3], "Total 6")
+
+        self.assertEqual(
+            [
+                (step.children, step.style["animationDelay"])
+                for step in finished[5][0].children[2].children[0].children[0].children.children
+            ],
+            [
+                ("Hand: 17", "0ms"),
+                ("Hand: 21", "{}ms".format(CARD_FLIP_DURATION_MS)),
+            ],
+        )
+        self.assertEqual(
+            [
+                (step.children, step.style["animationDelay"])
+                for step in finished[3].children
+            ],
+            [
+                ("Total 6", "0ms"),
+                ("Total 16", "{}ms".format(CARD_DEAL_INTERVAL_MS + CARD_FLIP_DURATION_MS)),
+                ("Total 18", "{}ms".format(CARD_DEAL_INTERVAL_MS + 2 * CARD_FLIP_DURATION_MS)),
+            ],
         )
 
     def test_hosted_betting_controls_are_inside_the_player_seat(self) -> None:

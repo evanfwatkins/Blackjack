@@ -1,6 +1,6 @@
 import unittest
 
-from lobbies import LOBBY_TTL_SECONDS, LobbyError, LobbyManager, MAX_PLAYERS
+from lobbies import LobbyError, LobbyManager, MAX_PLAYERS
 
 
 class LobbyManagerTests(unittest.TestCase):
@@ -51,7 +51,7 @@ class LobbyManagerTests(unittest.TestCase):
         )
         self.manager.end_lobby(host["code"], host["player_token"])
 
-        with self.assertRaisesRegex(LobbyError, "not found or expired"):
+        with self.assertRaisesRegex(LobbyError, "Lobby not found"):
             self.manager.get_lobby(host["code"], host["player_token"])
 
     def test_host_departure_ends_lobby_and_guest_departure_only_removes_guest(self) -> None:
@@ -65,12 +65,13 @@ class LobbyManagerTests(unittest.TestCase):
         )
         self.assertTrue(self.manager.leave_lobby(host["code"], host["player_token"]))
 
-    def test_lobby_expires_twenty_minutes_after_creation(self) -> None:
+    def test_lobby_does_not_expire_over_time(self) -> None:
         host = self.create_host()
-        self.now += LOBBY_TTL_SECONDS
+        self.now += 24 * 60 * 60
 
-        with self.assertRaisesRegex(LobbyError, "not found or expired"):
-            self.manager.get_lobby(host["code"], host["player_token"])
+        lobby_view = self.manager.get_lobby(host["code"], host["player_token"])
+        self.assertEqual(lobby_view["code"], host["code"])
+        self.assertNotIn("expires_at", lobby_view)
 
     def test_names_and_codes_are_validated(self) -> None:
         with self.assertRaisesRegex(LobbyError, "player name"):

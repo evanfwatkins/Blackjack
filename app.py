@@ -1712,7 +1712,8 @@ app.index_string = """<!DOCTYPE html>
         .bottom-panels { grid-template-columns: minmax(0, 1fr); gap: 14px; }
       }
       @media (prefers-reduced-motion: reduce) {
-                .deal-flip, .deal-flip .card-inner, .reveal-flip, .reveal-flip .card-inner, .balance-flash-value, .hosted-outcome-flash, .card-sweep, .score-reveal, .question-modal-card, .mode-tile { animation-duration: 1ms !important; animation-delay: 0ms !important; }
+                .deal-flip, .deal-flip .card-inner, .reveal-flip, .reveal-flip .card-inner, .balance-flash-value, .hosted-outcome-flash, .card-sweep, .score-reveal, .dealer-score-final, .question-modal-card, .mode-tile { animation-duration: 1ms !important; animation-delay: 0ms !important; }
+                .dealer-score-step { display: none !important; }
       }
     </style>
   </head>
@@ -2069,9 +2070,9 @@ def refresh_lobby_view(
         if lobby["is_host"]
         else "You joined this lobby"
     )
-    status_text = (
-        "Share this six-character code. Players: {}/{}. The lobby expires 20 minutes after creation."
-    ).format(player_count, MAX_PLAYERS)
+    status_text = "Share this six-character code. Players: {}/{}.".format(
+        player_count, MAX_PLAYERS
+    )
     host_controls_style = {"display": "block"} if lobby["is_host"] else {"display": "none"}
     start_controls_style = (
         {"display": "block"}
@@ -2407,14 +2408,25 @@ def _hosted_card_animation_delays(
                 delay = (2 * active_count + index) * CARD_DEAL_INTERVAL_MS
             dealer_animation_delays[index] = delay
     else:
+        player_card_delays = [
+            delay
+            for player_hands in player_delays.values()
+            for hand_delays in player_hands.values()
+            for delay in hand_delays.values()
+        ]
+        dealer_base_delay = (
+            max(player_card_delays) + CARD_DEAL_INTERVAL_MS
+            if player_card_delays
+            else 0
+        )
         changed_dealer_cards = []
         for index, card in enumerate(dealer_cards):
             if index < len(previous_dealer) and previous_dealer[index] is None:
-                dealer_reveal_delays[index] = 0
+                dealer_reveal_delays[index] = dealer_base_delay
             elif index >= len(previous_dealer) or previous_dealer[index] != card:
                 changed_dealer_cards.append(index)
         for index, card_index in enumerate(changed_dealer_cards):
-            dealer_animation_delays[card_index] = (
+            dealer_animation_delays[card_index] = dealer_base_delay + (
                 CARD_FLIP_DURATION_MS + index * CARD_DEAL_INTERVAL_MS
                 if dealer_reveal_delays
                 else index * CARD_DEAL_INTERVAL_MS
@@ -2426,6 +2438,73 @@ def _hosted_card_animation_delays(
         player_delays,
         snapshot,
     )
+
+
+def _hosted_score_progression(
+    cards: List[dict],
+    card_delays: Optional[Dict[int, int]],
+    prefix: str,
+    empty_label: str,
+) -> object:
+    if not cards:
+        return empty_label
+    if not card_delays:
+        return "{}{}".format(prefix, hand_total(cards))
+
+    totals = hand_totals_by_card(cards)
+    first_anim_index = min(card_delays)
+    if first_anim_index >= len(cards):
+        return "{}{}".format(prefix, totals[-1])
+
+    raw_steps = [
+        (
+            empty_label
+            if first_anim_index == 0
+            else "{}{}".format(prefix, totals[first_anim_index - 1]),
+            0,
+        )
+    ]
+    current_reveal_time = 0
+    for index in range(first_anim_index, len(cards)):
+        if index in card_delays:
+            current_reveal_time = card_delays[index] + CARD_FLIP_DURATION_MS
+        raw_steps.append(
+            ("{}{}".format(prefix, totals[index]), current_reveal_time)
+        )
+
+    steps = []
+    for label, reveal_time in raw_steps:
+        if steps and steps[-1][1] == reveal_time:
+            steps[-1] = (label, reveal_time)
+        else:
+            steps.append((label, reveal_time))
+
+    if len(steps) == 1:
+        return steps[0][0]
+
+    score_steps = []
+    for index, (label, reveal_time) in enumerate(steps):
+        is_final_step = index == len(steps) - 1
+        duration = (
+            1
+            if is_final_step
+            else max(1, steps[index + 1][1] - reveal_time)
+        )
+        score_steps.append(
+            html.Span(
+                label,
+                className=(
+                    "dealer-score-final"
+                    if is_final_step
+                    else "dealer-score-step"
+                ),
+                style={
+                    "animationDelay": "{}ms".format(reveal_time),
+                    "animationDuration": "{}ms".format(duration),
+                },
+            )
+        )
+    return html.Div(score_steps, className="dealer-score-sequence")
 
 
 def _hosted_player_seats(
@@ -2452,22 +2531,25 @@ def _hosted_player_seats(
                 active_hand = index == player["active_hand_index"] and (
                     is_current or (is_split and hand_status == "playing")
                 )
+                hand_delays = (
+                    (animation_delays or {})
+                    .get(player["player_id"], {})
+                    .get(index)
+                )
                 cards = _hand_cards(
                     hand,
-                    animation_delays=(
-                        (animation_delays or {})
-                        .get(player["player_id"], {})
-                        .get(index)
-                    ),
+                    animation_delays=hand_delays,
                 )
-                hand_label = (
-                    "Hand {}: {}".format(
-                        index + 1, hand_total(hand) if reveal_scores else "—"
-                    )
+                prefix = (
+                    "Hand {}: ".format(index + 1)
                     if is_split
-                    else "Hand: {}".format(
-                        hand_total(hand) if reveal_scores else "—"
-                    )
+                    else "Hand: "
+                )
+                hand_label = _hosted_score_progression(
+                    hand,
+                    None if reveal_scores else hand_delays,
+                    prefix=prefix,
+                    empty_label="{}—".format(prefix),
                 )
                 hand_views.append(
                     html.Div(
@@ -2867,10 +2949,25 @@ def refresh_hosted_game_view(
         else ""
     )
     dealer_score = no_update
-    if game_changed or scores_became_ready:
+    if game_changed:
+        dealer_card_delays = {
+            index: max(
+                dealer_animation_delays.get(index, 0),
+                dealer_reveal_delays.get(index, 0),
+            )
+            for index in range(len(view["dealer"]))
+            if index in dealer_animation_delays or index in dealer_reveal_delays
+        }
+        dealer_score = _hosted_score_progression(
+            view["dealer"],
+            None if score_ready else dealer_card_delays,
+            prefix="Total ",
+            empty_label="Total —",
+        )
+    elif scores_became_ready:
         dealer_score = (
             "Total {}".format(view["dealer_total"])
-            if score_ready and view["dealer"]
+            if view["dealer"]
             else "Total —"
         )
     round_controls = no_update

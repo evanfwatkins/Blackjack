@@ -9,7 +9,6 @@ from typing import Callable, Dict, List, Optional
 from hosted_game import HostedGameError, HostedRound
 
 
-LOBBY_TTL_SECONDS = 20 * 60
 MAX_PLAYERS = 4
 MAX_PLAYER_NAME_LENGTH = 15
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -49,7 +48,6 @@ class LobbyManager:
     def create_lobby(self, name: str) -> Dict[str, str]:
         clean_name = self._validate_name(name)
         with self._lock:
-            self._remove_expired()
             code = self._new_code()
             player = self._new_player(clean_name)
             self._lobbies[code] = Lobby(
@@ -98,7 +96,6 @@ class LobbyManager:
                     }
                     for player in lobby.players.values()
                 ],
-                "expires_at": lobby.created_at + LOBBY_TTL_SECONDS,
                 "revision": lobby.revision,
                 "game_started": lobby.game is not None,
                 "game_phase": lobby.game.phase if lobby.game else None,
@@ -302,21 +299,10 @@ class LobbyManager:
             )
             return donation_cents
 
-    def _remove_expired(self) -> None:
-        now = self._clock()
-        expired_codes = [
-            code
-            for code, lobby in self._lobbies.items()
-            if now - lobby.created_at >= LOBBY_TTL_SECONDS
-        ]
-        for code in expired_codes:
-            del self._lobbies[code]
-
     def _get_lobby(self, code: str) -> Lobby:
-        self._remove_expired()
         lobby = self._lobbies.get(code)
         if lobby is None:
-            raise LobbyError("Lobby not found or expired.")
+            raise LobbyError("Lobby not found.")
         return lobby
 
     def _find_player(self, lobby: Lobby, token: str) -> LobbyPlayer:
